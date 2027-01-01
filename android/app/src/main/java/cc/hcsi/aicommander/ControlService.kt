@@ -26,7 +26,7 @@ class StopReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) { ControlService.instance?.stop() }
 }
 
-internal enum class KeepAwakeMode(val wire: String) { OFF("off"), BOUNDED("bounded"), WHILE_CHARGING("while_charging") }
+internal enum class KeepAwakeMode(val wire: String) { OFF("off"), BOUNDED("bounded"), WHILE_CHARGING("while_charging"), CONTINUOUS("continuous") }
 
 class ControlService : AccessibilityService() {
     companion object {
@@ -279,6 +279,7 @@ class ControlService : AccessibilityService() {
             .setContentText(getString(when {
                 policy.paused -> R.string.notification_paused
                 keepAwakeMode == KeepAwakeMode.WHILE_CHARGING && keepAwake?.isHeld == true -> R.string.notification_dim_charging
+                keepAwakeMode == KeepAwakeMode.CONTINUOUS && keepAwake?.isHeld == true -> R.string.notification_dim_continuous
                 keepAwakeRemaining() > 0 -> R.string.notification_dim
                 else -> R.string.notification_message
             }))

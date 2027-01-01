@@ -66,6 +66,7 @@ class MainActivity : ComponentActivity() {
                                 val powerText = when(powerStatus) {
                                     "bounded" -> R.string.power_bounded
                                     "while_charging" -> R.string.power_charging
+                                    "continuous" -> R.string.power_continuous
                                     "charger_required" -> R.string.power_charger_required
                                     "unsupported" -> R.string.power_unsupported
                                     "paused_with_lock" -> R.string.power_paused_with_lock
@@ -114,7 +115,7 @@ class MainActivity : ComponentActivity() {
     }
     @Composable private fun KeepAwakeOptions(mode: KeepAwakeMode, choose: (KeepAwakeMode)->Unit) {
         for ((value,label) in listOf(KeepAwakeMode.OFF to R.string.power_off, KeepAwakeMode.BOUNDED to R.string.dim_opt_in,
-            KeepAwakeMode.WHILE_CHARGING to R.string.dim_charging_opt_in)) {
+            KeepAwakeMode.WHILE_CHARGING to R.string.dim_charging_opt_in, KeepAwakeMode.CONTINUOUS to R.string.dim_continuous_opt_in)) {
             Row { RadioButton(mode==value,{choose(value)}); Text(stringResource(label),Modifier.padding(top=14.dp)) }
         }
         Text(stringResource(R.string.power_best_effort),style=MaterialTheme.typography.bodySmall)

@@ -54,4 +54,7 @@
     <string name="power_paused_with_lock">保屏锁仍被持有时发生熄屏（或按了电源键），界面操作已暂停。</string>
     <string name="power_unplugged">已断开充电器，将按系统休眠时间熄屏。</string>
     <string name="notification_dim_charging">已请求充电时保屏。随时可停止；拔掉充电器或熄屏将释放。</string>
+    <string name="dim_continuous_opt_in">持续保屏，直到停止（不充电也可用）</string>
+    <string name="power_continuous">已请求持续保屏，可能增加耗电、发热。</string>
+    <string name="notification_dim_continuous">已请求持续保屏。点击停止或按电源键释放。</string>
 </resources>

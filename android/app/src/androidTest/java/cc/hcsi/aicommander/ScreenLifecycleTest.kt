@@ -130,6 +130,21 @@ class ScreenLifecycleTest {
             main {service.stop()}
             assertFalse(status().getBoolean("keepAwakeHeld"))
             Log.i("AIC-LifecycleTest","Charging mode, foreground third-party app, unplug/replug, and explicit stop passed.")
+            // Continuous battery mode is explicit and does not require a charger.
+            shell("dumpsys battery unplug")
+            waitUntil {!status().getBoolean("charging")}
+            main {service.start(fake,KeepAwakeMode.CONTINUOUS)}
+            assertEquals("continuous",status().getString("keepAwakeMode"))
+            assertTrue(status().getBoolean("keepAwakeHeld"))
+            assertEquals(0L,status().getLong("keepAwakeRemainingMs"))
+            shell("am start -a android.settings.SETTINGS")
+            shell("settings put system screen_off_timeout 1000")
+            SystemClock.sleep(6500)
+            assertTrue("Continuous battery mode should hold display",status().getBoolean("screenInteractive"))
+            shell("input keyevent 26")
+            waitUntil {val x=status(); x.getBoolean("requiresLocalResume") && !x.getBoolean("keepAwakeHeld")}
+            assertEquals("continuous",status().getString("lastPauseKeepAwakeMode"))
+            Log.i("AIC-LifecycleTest","Continuous battery mode and power-button release passed.")
         } finally {
             main { service.stop() }
             shell("dumpsys battery reset")

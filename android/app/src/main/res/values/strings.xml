@@ -54,4 +54,7 @@
     <string name="power_paused_with_lock">Screen slept despite a held keep-awake lock (or power button). UI control is paused.</string>
     <string name="power_unplugged">Charger disconnected; system timeout applies.</string>
     <string name="notification_dim_charging">Keep-awake requested while charging. Stop any time; unplugging or sleeping releases it.</string>
+    <string name="dim_continuous_opt_in">Keep display awake until stopped, including on battery</string>
+    <string name="power_continuous">Continuous keep-awake requested. May drain battery and heat the device.</string>
+    <string name="notification_dim_continuous">Continuous keep-awake requested. Stop or press the power button to release.</string>
 </resources>
