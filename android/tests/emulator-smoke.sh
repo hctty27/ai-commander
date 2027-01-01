@@ -55,7 +55,9 @@ test_apk=$(find /tmp/android-instrumentation -name '*.apk' | head -1)
 test -n "$test_apk"
 adb install "$test_apk"
 adb shell pm grant "$app" android.permission.POST_NOTIFICATIONS
-adb shell am instrument -w -r "$app.test/androidx.test.runner.AndroidJUnitRunner" | tee /tmp/android-smoke/lifecycle.txt
+adb shell am instrument --no-restart -w -r "$app.test/androidx.test.runner.AndroidJUnitRunner" | tee /tmp/android-smoke/lifecycle.txt
+adb shell dumpsys accessibility > /tmp/android-smoke/lifecycle-accessibility.txt
+adb logcat -d -s AccessibilityManagerService ActivityManager AndroidRuntime AIC-LifecycleTest > /tmp/android-smoke/lifecycle-logcat.txt
 grep -q 'OK (1 test)' /tmp/android-smoke/lifecycle.txt
 adb logcat -d -s AIC-LifecycleTest:I > /tmp/android-smoke/lifecycle-metrics.txt
 adb shell settings delete secure enabled_accessibility_services
