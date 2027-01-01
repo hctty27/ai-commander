@@ -195,7 +195,9 @@ class ControlService : AccessibilityService() {
         val current = tree()
         try {
             val result = current.json
-            if (!includeImage) return Wire.text(result)
+            val treeEnvelope = Wire.text(result)
+            if (treeEnvelope.toString().toByteArray().size > 960000) return Wire.error("SNAPSHOT_TOO_LARGE")
+            if (!includeImage) return treeEnvelope
             val pic = withTimeoutOrNull(2000) { screenshot() } ?: JSONObject().put("error","SCREENSHOT_TIMEOUT")
             // Reject stale screenshot if the active window changed while the capture was in flight.
             val check = tree()
@@ -204,10 +206,15 @@ class ControlService : AccessibilityService() {
             } finally { check.close() }
             val image = pic.optString("data")
             if (image.isEmpty()) return Wire.text(result.put("screenshotError",pic.optString("error")))
-            if (image.length > 1200000) return Wire.text(result.put("screenshotError","SCREENSHOT_TOO_LARGE"))
+            if (image.length > 650000) return Wire.text(result.put("screenshotError","SCREENSHOT_TOO_LARGE"))
             result.put("screenshot",JSONObject().put("width",pic.optInt("width")).put("height",pic.optInt("height"))
                 .put("screenWidth",pic.optInt("screenWidth")).put("screenHeight",pic.optInt("screenHeight")))
-            return Wire.text(result).apply { getJSONArray("content").put(JSONObject().put("type","image").put("mimeType","image/jpeg").put("data",image)) }
+            val withImage = Wire.text(result).apply { getJSONArray("content").put(JSONObject().put("type","image").put("mimeType","image/jpeg").put("data",image)) }
+            if (withImage.toString().toByteArray().size > 1000000) {
+                result.remove("screenshot")
+                return Wire.text(result.put("screenshotError","RESULT_TOO_LARGE"))
+            }
+            return withImage
         } finally { current.close() }
     }
     private suspend fun gesture(x: Int,y: Int,x2: Int,y2: Int,duration: Long): Boolean = suspendCancellableCoroutine { cont ->
