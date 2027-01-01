@@ -11,6 +11,7 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class RelayClient {
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
@@ -51,20 +52,22 @@ internal class RelayClient {
     }
     private class SocketInbox : WebSocketListener() {
         val inbox = Channel<String>(16)
+        val connected = AtomicBoolean(false)
         val opened = CompletableDeferred<Unit>()
-        override fun onOpen(ws: WebSocket, response: Response) { opened.complete(Unit) }
+        override fun onOpen(ws: WebSocket, response: Response) { connected.set(true); opened.complete(Unit) }
         override fun onMessage(ws: WebSocket, text: String) {
-            if (text.length > Wire.MAX_FRAME || !inbox.trySend(text).isSuccess) { ws.cancel(); inbox.close() }
+            if (text.length > Wire.MAX_FRAME || !inbox.trySend(text).isSuccess) { connected.set(false); ws.cancel(); inbox.close() }
         }
-        override fun onMessage(ws: WebSocket, bytes: okio.ByteString) { ws.cancel(); inbox.close() }
-        override fun onClosing(ws: WebSocket, code: Int, reason: String) { ws.close(code,null); inbox.close() }
-        override fun onClosed(ws: WebSocket, code: Int, reason: String) { inbox.close() }
+        override fun onMessage(ws: WebSocket, bytes: okio.ByteString) { connected.set(false); ws.cancel(); inbox.close() }
+        override fun onClosing(ws: WebSocket, code: Int, reason: String) { connected.set(false); ws.close(code,null); inbox.close() }
+        override fun onClosed(ws: WebSocket, code: Int, reason: String) { connected.set(false); inbox.close() }
         override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+            connected.set(false)
             opened.completeExceptionally(IllegalStateException("Relay connection failed (${response?.code ?: "network"})"))
             inbox.close(IllegalStateException("Relay disconnected"))
         }
     }
-    private suspend fun connect(record: JSONObject, handshake: String, block: suspend (WebSocket, Channel<String>) -> Unit) {
+    private suspend fun connect(record: JSONObject, handshake: String, block: suspend (WebSocket, Channel<String>, AtomicBoolean) -> Unit) {
         val origin = Wire.origin(record.getString("origin"))
         val listener = SocketInbox()
         val request = Request.Builder().url(origin.replaceFirst("https://","wss://") + "/agent")
@@ -74,14 +77,14 @@ internal class RelayClient {
         val ws = client.newWebSocket(request, listener)
         try {
             withTimeout(8000) { listener.opened.await() }
-            block(ws, listener.inbox)
-        } finally { ws.cancel(); listener.inbox.cancel() }
+            block(ws, listener.inbox, listener.connected)
+        } finally { listener.connected.set(false); ws.cancel(); listener.inbox.cancel() }
     }
     private fun send(ws: WebSocket, obj: JSONObject) { check(ws.send(obj.toString())) }
     private suspend fun receive(inbox: Channel<String>): JSONObject = JSONObject(inbox.receive())
     private fun sameBase(obj: JSONObject, id: String, grant: JSONObject, nonce: String) =
         obj.optString("device_id") == id && Wire.sameGrant(obj.optJSONObject("access_grant"),grant) && obj.optString("client_nonce") == nonce
-    suspend fun verify(record: JSONObject) = connect(record,"full_grant_handshake_v1") { ws,inbox ->
+    suspend fun verify(record: JSONObject) = connect(record,"full_grant_handshake_v1") { ws,inbox,_ ->
         val id = record.getString("device_id")
         val grant = record.getJSONObject("access_grant")
         val nonce = secret()
@@ -98,8 +101,8 @@ internal class RelayClient {
                 verified.optString("server_nonce") == server && verified.optString("status") == "pending_activation")
         }
     }
-    suspend fun run(record: JSONObject, guard: ReplayGuard, ready: () -> Unit, execute: suspend (String, JSONObject) -> JSONObject) =
-        connect(record, Wire.RUNTIME) { ws, inbox ->
+    suspend fun run(record: JSONObject, guard: ReplayGuard, ready: () -> Unit, execute: suspend (String, JSONObject, () -> Boolean) -> JSONObject) =
+        connect(record, Wire.RUNTIME) { ws, inbox, connected ->
             val id = record.getString("device_id")
             val grant = record.getJSONObject("access_grant")
             val nonce = secret()
@@ -110,7 +113,7 @@ internal class RelayClient {
                 send(ws,frame)
                 val challenge = receive(inbox)
                 require(challenge.optString("type") == "full_runtime_challenge_v1" && sameBase(challenge,id,grant,nonce) &&
-                    challenge.optString("execution_contract") == Wire.MODE && Wire.secret(challenge.optString("server_nonce")) &&
+                    challenge.optString("execution_contract") == Wire.MODE && Wire.secret(challenge.optString("server_nonce")) && challenge.optString("server_nonce") != nonce &&
                     Wire.uuid(challenge.optString("session_generation")))
                 generation = challenge.getString("session_generation")
                 val server = challenge.getString("server_nonce")
@@ -128,8 +131,8 @@ internal class RelayClient {
                 val job = JSONObject(raw)
                 require(Wire.job(job,id,grant,generation))
                 val jobId = job.getString("id")
-                require(guard.admit(jobId)) { "Duplicate or exhausted job identifiers" }
-                val result = execute(job.getString("tool"),job.getJSONObject("args"))
+                require(connected.get() && guard.admit(jobId)) { "Duplicate or exhausted job identifiers" }
+                val result = execute(job.getString("tool"),job.getJSONObject("args")) { connected.get() }
                 val reply = JSONObject().put("device_id",id).put("access_grant",grant).put("session_generation",generation)
                     .put("id",jobId).put("result",result)
                 require(reply.toString().toByteArray().size <= Wire.MAX_FRAME)
