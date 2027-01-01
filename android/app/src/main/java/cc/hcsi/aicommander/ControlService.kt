@@ -56,6 +56,7 @@ class ControlService : AccessibilityService() {
     internal fun start(record: JSONObject) {
         if (enabled || !notificationAvailable() || !unlocked()) return
         enabled = true
+        cancelRequested = false
         val localSession = UUID.randomUUID().toString()
         sessionId = localSession
         showNotification()
@@ -258,8 +259,8 @@ class ControlService : AccessibilityService() {
         } finally { tree.close() }
     }
     private suspend fun handle(tool: String,args: JSONObject): JSONObject {
-        cancelRequested = false
         return try {
+            if (cancelRequested && tool in setOf("android_open_app","android_action","android_batch")) return Wire.error("CANCELLED_REFRESH_SNAPSHOT")
             when(tool) {
                 "android_list_apps" -> Wire.text(listApps())
                 "android_open_app" -> {
@@ -270,7 +271,9 @@ class ControlService : AccessibilityService() {
                         Wire.text(JSONObject().put("launched",pkg))
                     }
                 }
-                "android_snapshot" -> snapshot(args.optBoolean("screenshot",false))
+                "android_snapshot" -> snapshot(args.optBoolean("screenshot",false)).also {
+                    if (!it.optBoolean("isError")) cancelRequested=false
+                }
                 "android_action" -> Wire.text(action(args,args.getString("revision")))
                 "android_batch" -> {
                     val steps = args.getJSONArray("actions")
@@ -291,7 +294,7 @@ class ControlService : AccessibilityService() {
                     Wire.text(JSONObject().put("results",results).put("completed",results.length()==steps.length() && results.optJSONObject(results.length()-1)?.optBoolean("success")==true)
                         .put("timeBudgetReached",timeBudgetReached))
                 }
-                "android_cancel" -> { cancelRequested = true; Wire.text(JSONObject().put("cancelRequested",true).put("note","A gesture already dispatched may finish; stop locally for immediate session disconnection.")) }
+                "android_cancel" -> { cancelRequested = true; Wire.text(JSONObject().put("cancelRequested",true).put("note","A gesture already dispatched may finish. Further actions are paused until a fresh snapshot; stop locally for immediate session disconnection.")) }
                 "android_status" -> Wire.text(JSONObject().put("active",enabled).put("unlocked",unlocked()).put("capabilities",JSONArray(Wire.tools.toList())))
                 else -> Wire.error("UNSUPPORTED_TOOL")
             }
