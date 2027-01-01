@@ -23,7 +23,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      # GitHub-hosted Ubuntu already provides the Android SDK; setup-android
+      # v3 attempts to install the obsolete SDK 'tools' package.
+      - run: sdkmanager --list_installed
       - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
       - uses: gradle/actions/setup-gradle@v4
         with:
