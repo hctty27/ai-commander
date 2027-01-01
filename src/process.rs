@@ -1819,8 +1819,16 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn planned_handoff_keeps_completed_but_readable_process_output() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut processes = Processes::new(dir.path().canonicalize().unwrap());
+        let dir = std::env::temp_dir().join(format!("aic-standby-output-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let mut processes = Processes::new(dir.canonicalize().unwrap());
         #[cfg(target_os = "linux")]
         let command = "printf 'standby-retained\\n'";
         #[cfg(windows)]
