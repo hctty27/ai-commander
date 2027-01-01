@@ -13,6 +13,8 @@ import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal class RelayRevoked : IllegalStateException("Cloud authorization revoked")
+
 internal class RelayClient {
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).pingInterval(15, TimeUnit.SECONDS).build()
@@ -59,11 +61,11 @@ internal class RelayClient {
             if (text.length > Wire.MAX_FRAME || !inbox.trySend(text).isSuccess) { connected.set(false); ws.cancel(); inbox.close() }
         }
         override fun onMessage(ws: WebSocket, bytes: okio.ByteString) { connected.set(false); ws.cancel(); inbox.close() }
-        override fun onClosing(ws: WebSocket, code: Int, reason: String) { connected.set(false); ws.close(code,null); inbox.close() }
+        override fun onClosing(ws: WebSocket, code: Int, reason: String) { connected.set(false); ws.close(code,null); inbox.close(if (code == 4001) RelayRevoked() else null) }
         override fun onClosed(ws: WebSocket, code: Int, reason: String) { connected.set(false); inbox.close() }
         override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
             connected.set(false)
-            opened.completeExceptionally(IllegalStateException("Relay connection failed (${response?.code ?: "network"})"))
+            opened.completeExceptionally(if (response?.code in setOf(401,403)) RelayRevoked() else IllegalStateException("Relay connection failed"))
             inbox.close(IllegalStateException("Relay disconnected"))
         }
     }
