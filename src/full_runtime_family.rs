@@ -452,6 +452,22 @@ impl RuntimeFamilies {
             Err(_) => true,
         }
     }
+    pub(super) fn retains_for_handoff(&self) -> bool {
+        if self.shared.job_active.load(Ordering::Acquire) {
+            return true;
+        }
+        match self.shared.state.try_lock() {
+            Ok(state) => state.entries.values().any(|entry| {
+                entry.core.working.load(Ordering::Acquire)
+                    || entry
+                        .core
+                        .kernel
+                        .try_read()
+                        .map_or(true, |kernel| kernel.retains_for_handoff())
+            }),
+            Err(_) => true,
+        }
+    }
     pub(super) fn clear(&self) -> Result<()> {
         // Even a prior cleanup error cannot prevent attempts to drain
         // remaining exact owned contexts.

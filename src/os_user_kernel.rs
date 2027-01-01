@@ -362,6 +362,12 @@ impl NativeExecutionCore {
             || self.resources.busy_for_update()
     }
 
+    fn retains_for_handoff(&self) -> bool {
+        self.executor.processes.retains_for_handoff()
+            || self.executor.searches.retains_for_handoff()
+            || self.resources.retains_for_handoff()
+    }
+
     pub(super) fn disconnect(&self) -> Result<()> {
         self.resources.clear();
         self.executor.disconnect()
@@ -513,6 +519,10 @@ impl OsUserKernel {
 
     pub(crate) fn busy_for_update(&self) -> bool {
         self.core.busy_for_update()
+    }
+
+    pub(crate) fn retains_for_handoff(&self) -> bool {
+        self.core.retains_for_handoff()
     }
 
     pub(crate) fn disconnect(&self) -> Result<()> {

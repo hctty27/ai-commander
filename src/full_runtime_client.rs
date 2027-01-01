@@ -25,8 +25,9 @@ use crate::{
     },
 };
 use ai_commander_protocol::idle_handoff::{
-    HandoffFrame, HandoffOutcome, IDLE_HANDOFF_HEADER, IDLE_HANDOFF_VERSION, is_handoff_frame,
-    parse_handoff_frame,
+    HandoffFrame, HandoffOutcome, IDLE_HANDOFF_HEADER, IDLE_HANDOFF_VERSION,
+    STANDBY_HANDOFF_HEADER, STANDBY_HANDOFF_VERSION, STANDBY_SOURCE_HEADER, StandbyFrame,
+    is_handoff_frame, parse_handoff_frame, parse_standby_frame,
 };
 use ai_commander_protocol::local_tool_catalog::{
     RESOURCE_STREAMING_HEADER, RESOURCE_STREAMING_VERSION,
@@ -83,6 +84,63 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type QueuedRuntimeMessage = (Message, Instant);
+// The response and actual preconnected socket are reused by run_session;
+// there is no second TCP/TLS connection after release of the old owner.
+type StandbySocket = (
+    Socket,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+);
+
+async fn open_standby(
+    endpoint: &Url,
+    application_headers: &tokio_tungstenite::tungstenite::http::HeaderMap,
+    max_frame: usize,
+    stamp: &FullRuntimeStamp,
+    signals: &mut LocalStop,
+) -> Result<Option<StandbySocket>> {
+    let mut request = endpoint.as_str().into_client_request()?;
+    request.headers_mut().extend(application_headers.clone());
+    request.headers_mut().insert(
+        STANDBY_SOURCE_HEADER,
+        HeaderValue::from_str(&stamp.session_generation().to_string())?,
+    );
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(max_frame))
+        .max_frame_size(Some(max_frame));
+    let connector = crate::tls_client::websocket_connector()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let attempt = async {
+        let (mut socket, response) =
+            connect_async_tls_with_config(request, Some(config), false, connector)
+                .await
+                .ok()?;
+        if !exact_capability(
+            response.headers(),
+            STANDBY_HANDOFF_HEADER,
+            STANDBY_HANDOFF_VERSION,
+        )
+        .ok()?
+        {
+            return None;
+        }
+        let Message::Text(text) = socket.next().await?.ok()? else {
+            return None;
+        };
+        let StandbyFrame::Ready {
+            source_generation,
+            target_node: _,
+        } = parse_standby_frame(text.as_bytes()).ok()?;
+        if source_generation != stamp.session_generation() {
+            return None;
+        }
+        Some((socket, response))
+    };
+    tokio::select! {
+        biased;
+        _=signals.wait()=>Err(interrupted(RuntimeExit::LocalStop)),
+        result=timeout_at(deadline,attempt)=>Ok(result.ok().flatten()),
+    }
+}
 
 fn note_runtime_inbound(deadline: &mut Instant, received_at: Instant) {
     // A deferred frame retains its actual receive time, not the time the
@@ -1281,6 +1339,7 @@ async fn run_session(
     mode: RuntimeMode,
     reached_ready: &mut bool,
     families: &mut RuntimeFamilies,
+    standby: &mut Option<StandbySocket>,
 ) -> Result<()> {
     local.validate_current()?;
     local_recheck()?;
@@ -1316,6 +1375,10 @@ async fn run_session(
         request.headers_mut().insert(
             IDLE_HANDOFF_HEADER,
             HeaderValue::from_static(IDLE_HANDOFF_VERSION),
+        );
+        request.headers_mut().insert(
+            STANDBY_HANDOFF_HEADER,
+            HeaderValue::from_static(STANDBY_HANDOFF_VERSION),
         );
     }
     // Sharing is additive to the authenticated HTTPS runtime. Validate the
@@ -1432,15 +1495,25 @@ async fn run_session(
     let config = WebSocketConfig::default()
         .max_message_size(Some(max_frame))
         .max_frame_size(Some(max_frame));
-    let connector = crate::tls_client::websocket_connector()?;
-    let connected = tokio::select! {
-        biased;
-        _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
-        result=timeout(CONNECT_TIMEOUT,connect_async_tls_with_config(request,Some(config),false,connector))=>result,
+    let application_headers = request
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.as_str() == "authorization" || name.as_str().starts_with("x-aic-"))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<tokio_tungstenite::tungstenite::http::HeaderMap>();
+    let (mut socket, response) = if let Some(prepared) = standby.take() {
+        prepared
+    } else {
+        let connector = crate::tls_client::websocket_connector()?;
+        let connected = tokio::select! {
+            biased;
+            _=signals.wait()=>return Err(interrupted(RuntimeExit::LocalStop)),
+            result=timeout(CONNECT_TIMEOUT,connect_async_tls_with_config(request,Some(config),false,connector))=>result,
+        };
+        connected
+            .map_err(|_| interrupted(RuntimeExit::Retry))?
+            .map_err(transport_error)?
     };
-    let (mut socket, response) = connected
-        .map_err(|_| interrupted(RuntimeExit::Retry))?
-        .map_err(transport_error)?;
     let family_negotiated = exact_capability(
         response.headers(),
         RUNTIME_FAMILY_LEASE_HEADER,
@@ -1459,6 +1532,16 @@ async fn run_session(
         !handoff_negotiated || (handoff_advertised && family_negotiated),
         "unsolicited idle handoff capability"
     );
+    let standby_negotiated = exact_capability(
+        response.headers(),
+        STANDBY_HANDOFF_HEADER,
+        STANDBY_HANDOFF_VERSION,
+    )?;
+    ensure!(
+        !standby_negotiated || handoff_negotiated,
+        "unsolicited standby handoff capability"
+    );
+
     let shared_negotiated = exact_capability(
         response.headers(),
         SHARED_SPACE_HEADER,
@@ -1773,7 +1856,17 @@ async fn run_session(
                                 shared.refresh_local_withdrawals(paired,families)?;
                                 if let Some(runtime)=transfers.as_mut(){runtime.cancel_shared_if(|binding|!shared.permits_transfer(paired,binding))?;}
                             }
-                            let busy = local_idle_busy(local, &queued, &updates, &transfers, &kernel, families, family_negotiated, pending_job.is_some() || pending_shared.is_some()) || shared_client.as_ref().is_some_and(|s|s.busy_for_handoff());
+                            let mut busy = local_idle_busy(local, &queued, &updates, &transfers, &kernel, families, family_negotiated, pending_job.is_some() || pending_shared.is_some()) || shared_client.as_ref().is_some_and(|s|s.busy_for_handoff());
+                            if standby_negotiated && !busy {
+                                // Do not clear even completed-but-readable handles.
+                                busy=kernel.retains_for_handoff() || families.retains_for_handoff();
+                                if !busy {
+                                    *standby=open_standby(&endpoint,&application_headers,max_frame,&stamp,signals).await?;
+                                    busy=standby.is_none();
+                                    local.validate_current()?;
+                                    local_recheck()?;
+                                }
+                            }
                             if !busy {
                                 // This is the serialized admission point. No more
                                 // jobs can enter this generation after cleanup.
@@ -2136,6 +2229,7 @@ pub async fn run(
     let mut families = RuntimeFamilies::new()?;
     let mut delay = Duration::from_secs(1);
     let mut conflicts_since: Option<Instant> = None;
+    let mut standby = None;
     loop {
         let mut reached_ready = false;
         let outcome = run_session(
@@ -2148,6 +2242,7 @@ pub async fn run(
             mode,
             &mut reached_ready,
             &mut families,
+            &mut standby,
         )
         .await;
         if reached_ready {
@@ -2215,6 +2310,11 @@ pub async fn run(
                 if exit == RuntimeExit::Conflict && conflicts_since.is_none() {
                     conflicts_since = Some(Instant::now());
                 }
+                if exit == RuntimeExit::PlannedHandoff && standby.is_some() {
+                    // No reconnect backoff: complete the already-open target handshake.
+                    continue;
+                }
+                standby = None;
                 let wait = bounded_conflict_wait(delay, conflicts_since, Instant::now())?;
                 println!(
                     "Native runtime reconnecting after {}s (no job resubmission).",

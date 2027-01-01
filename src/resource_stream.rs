@@ -544,6 +544,16 @@ impl Resources {
             Err(_) => true,
         }
     }
+    // Includes completed cursor retry buffers, not only live native handles.
+    pub(super) fn retains_for_handoff(&self) -> bool {
+        match self.slots.try_lock() {
+            Ok(mut slots) => {
+                slots.retain(|slot| slot.touched.elapsed() < IDLE);
+                !slots.is_empty()
+            }
+            Err(_) => true,
+        }
+    }
     pub(super) fn clear_family(&self) {
         self.close_family_admission();
         // An already-admitted slow page may hold this lock. Its result is

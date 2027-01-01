@@ -1251,6 +1251,11 @@ impl Processes {
             .iter()
             .any(|s| !matches!(s.refresh(), Ok(Some(_))))
     }
+    // A completed process still owns its readable output until normal
+    // retention expiry. Planned v2 handoff must not destroy that handle.
+    pub(crate) fn retains_for_handoff(&self) -> bool {
+        self.cleanup().is_err() || !self.sessions_snapshot().is_empty()
+    }
     fn sessions_snapshot(&self) -> Vec<Arc<Session>> {
         self.sessions.lock().unwrap().values().cloned().collect()
     }
