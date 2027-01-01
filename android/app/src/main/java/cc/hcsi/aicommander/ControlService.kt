@@ -31,6 +31,7 @@ class ControlService : AccessibilityService() {
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var session: Job? = null
+    private var sessionId = ""
     private var enabled = false
     private var epoch = ""
     private var revisionCounter = 0L
@@ -53,8 +54,11 @@ class ControlService : AccessibilityService() {
     internal fun start(record: JSONObject) {
         if (enabled || !notificationAvailable() || !unlocked()) return
         enabled = true
+        val localSession = UUID.randomUUID().toString()
+        sessionId = localSession
         showNotification()
         session = scope.launch {
+            val relay = RelayClient()
             var wait = 1000L
             try {
                 while (enabled && isActive) {
@@ -62,32 +66,37 @@ class ControlService : AccessibilityService() {
                     epoch = UUID.randomUUID().toString()
                     state.value = "Connecting…"
                     try {
-                        RelayClient().run(record,guard,{ state.value = "Connected — remote access active"; wait = 1000L }) { tool,args,link ->
+                        relay.run(record,guard,{ state.value = "Connected — remote access active"; wait = 1000L }) { tool,args,link ->
                             connected = link
                             if (!enabled || !unlocked() || !connected()) Wire.error("LOCAL_ACCESS_STOPPED") else handle(tool,args)
                         }
                     } catch (e: CancellationException) { throw e }
+                    catch (_: RelayRevoked) { break }
                     catch (_: Exception) { state.value = "Disconnected — reconnecting" }
                     epoch = ""
                     delay(wait)
                     wait = (wait * 2).coerceAtMost(30000L)
                 }
             } finally {
+                if (sessionId == localSession) {
                 enabled = false; epoch = ""
                 (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(notificationId)
                 state.value = "Ready — remote access stopped"
+                }
             }
         }
     }
 
     internal fun stop() {
-        enabled = false; epoch = ""; cancelRequested = true
+        enabled = false; epoch = ""; sessionId = ""; cancelRequested = true
         session?.cancel(); session = null
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(notificationId)
         if (instance === this) state.value = "Ready — remote access stopped"
     }
     private fun notificationAvailable(): Boolean =
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).areNotificationsEnabled()
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).let { manager ->
+            manager.areNotificationsEnabled() && manager.getNotificationChannel("active")?.importance != NotificationManager.IMPORTANCE_NONE
+        }
 
     private fun showNotification() {
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
