@@ -40,16 +40,16 @@ adb shell settings put secure accessibility_enabled 1
 for attempt in {1..12}; do
   sleep 2
   adb shell dumpsys accessibility > /tmp/android-smoke/accessibility.txt
-  if grep -i -A12 'bound services' /tmp/android-smoke/accessibility.txt | grep -q 'cc.hcsi.aicommander\|AI Commander'; then
+  if grep -i 'bound services' /tmp/android-smoke/accessibility.txt | grep -q 'cc.hcsi.aicommander\|AI Commander'; then
     break
   fi
 done
-grep -i -A12 'bound services' /tmp/android-smoke/accessibility.txt | grep -q 'cc.hcsi.aicommander\|AI Commander'
+grep -i 'bound services' /tmp/android-smoke/accessibility.txt | grep -q 'cc.hcsi.aicommander\|AI Commander'
 adb shell am start -W -n "$app/.MainActivity"
 sleep 2
 adb exec-out screencap -p > /tmp/android-smoke/ready.png
 adb shell dumpsys meminfo "$app" > /tmp/android-smoke/idle-memory.txt
-adb shell settings put secure enabled_accessibility_services ""
+adb shell settings delete secure enabled_accessibility_services
 adb shell settings put secure accessibility_enabled 0
 adb shell am force-stop "$app"
 echo "Android launch and local stopped/ready accessibility states passed"
