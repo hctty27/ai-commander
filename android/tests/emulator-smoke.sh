@@ -5,24 +5,37 @@ apk=$(find /tmp/android-candidate -name '*.apk' | head -1)
 test -n "$apk"
 app=cc.hcsi.aicommander
 adb install "$apk"
-adb shell am start -W -n "$app/.MainActivity"
-sleep 3
-adb shell uiautomator dump /sdcard/ai-commander-smoke.xml
-adb pull /sdcard/ai-commander-smoke.xml /tmp/android-smoke/start.xml
-grep -q 'AI Commander' /tmp/android-smoke/start.xml
-grep -q 'Accessibility disabled' /tmp/android-smoke/start.xml
-adb exec-out screencap -p > /tmp/android-smoke/start.png
+adb shell wm dismiss-keyguard
+# A fresh Google APIs CI image may still show the launcher ANR while the
+# test application starts. Close only the unrelated synthetic-test launcher
+# and retry the actual app, never ignore an AI Commander ANR.
+adb shell am force-stop com.google.android.apps.nexuslauncher || true
+assert_ui() {
+  local name="$1" expected="$2"
+  for attempt in {1..5}; do
+    adb shell am start -W -n "$app/.MainActivity"
+    sleep 4
+    adb shell uiautomator dump "/sdcard/ai-commander-smoke-$name.xml"
+    adb pull "/sdcard/ai-commander-smoke-$name.xml" "/tmp/android-smoke/$name.xml"
+    adb exec-out screencap -p > "/tmp/android-smoke/$name.png"
+    if grep -q 'package="cc.hcsi.aicommander"' "/tmp/android-smoke/$name.xml" && grep -q "$expected" "/tmp/android-smoke/$name.xml"; then
+      return 0
+    fi
+    if grep -q "Pixel Launcher isn't responding" "/tmp/android-smoke/$name.xml"; then
+      adb shell am force-stop com.google.android.apps.nexuslauncher || true
+    fi
+  done
+  cat "/tmp/android-smoke/$name.xml"
+  adb logcat -d -s AndroidRuntime
+  return 1
+}
+assert_ui start 'Accessibility disabled'
 # Device under test is an isolated emulator. Simulate owner granting its
 # accessibility service; never do this on a user's physical device.
 adb shell settings put secure enabled_accessibility_services "$app/$app.ControlService"
 adb shell settings put secure accessibility_enabled 1
-sleep 3
-adb shell am start -W -n "$app/.MainActivity"
-sleep 2
-adb shell uiautomator dump /sdcard/ai-commander-smoke-ready.xml
-adb pull /sdcard/ai-commander-smoke-ready.xml /tmp/android-smoke/ready.xml
-grep -q 'Ready' /tmp/android-smoke/ready.xml
-adb exec-out screencap -p > /tmp/android-smoke/ready.png
+sleep 5
+assert_ui ready 'Ready'
 adb shell dumpsys meminfo "$app" > /tmp/android-smoke/idle-memory.txt
 adb shell settings put secure enabled_accessibility_services ""
 adb shell settings put secure accessibility_enabled 0
