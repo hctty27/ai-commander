@@ -214,6 +214,10 @@ fn actual_os_user_native_windows_terminal_lifecycle() -> Result<()> {
     let grant = SyntheticGrant::for_fixture(&fixture.0)?;
     println!("ACTUAL_OS_USER_SUBJECT {}", grant.subject.as_str());
     let processes = Processes::new(fixture.0.clone());
+    assert!(
+        !processes.retains_for_handoff(),
+        "empty native runtime must permit planned handoff"
+    );
     assert!(!processes.is_allowed(), "legacy lists must stay empty");
     #[cfg(target_os = "linux")]
     let (write, list, read, unseen, script, blocked, unsupported, malformed) = (
@@ -276,6 +280,10 @@ fn actual_os_user_native_windows_terminal_lifecycle() -> Result<()> {
     }
     let start = actual_start(&processes, &grant, write)?;
     complete_output(&processes, &start)?;
+    assert!(
+        processes.retains_for_handoff(),
+        "completed native output remains readable and must not be cleared by standby handoff"
+    );
     assert_eq!(
         std::fs::read_to_string(fixture.0.join("sample.txt"))?.trim(),
         "alpha"
@@ -398,6 +406,10 @@ fn actual_os_user_native_windows_terminal_lifecycle() -> Result<()> {
     assert!(!fixture.0.join("UNSUPPORTED_MUST_NOT_EXIST").exists());
     println!("ACTUAL_REFUSED_AND_MISMATCHED_NO_SPAWN");
     processes.disconnect()?;
+    assert!(
+        !processes.retains_for_handoff(),
+        "confirmed native cleanup releases planned handoff gate"
+    );
     assert!(processes.sessions.lock().unwrap().is_empty());
     println!("ACTUAL_OWNED_SESSION_CLEANUP_OK");
     Ok(())

@@ -1251,6 +1251,11 @@ impl Processes {
             .iter()
             .any(|s| !matches!(s.refresh(), Ok(Some(_))))
     }
+    // A completed process still owns its readable output until normal
+    // retention expiry. Planned v2 handoff must not destroy that handle.
+    pub(crate) fn retains_for_handoff(&self) -> bool {
+        self.cleanup().is_err() || !self.sessions_snapshot().is_empty()
+    }
     fn sessions_snapshot(&self) -> Vec<Arc<Session>> {
         self.sessions.lock().unwrap().values().cloned().collect()
     }
@@ -1811,6 +1816,56 @@ impl Drop for Processes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn planned_handoff_keeps_completed_but_readable_process_output() {
+        let dir = std::env::temp_dir().join(format!("aic-standby-output-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let mut processes = Processes::new(dir.canonicalize().unwrap());
+        #[cfg(target_os = "linux")]
+        let command = "printf 'standby-retained\\n'";
+        #[cfg(windows)]
+        let command = "Write-Output 'standby-retained'";
+        processes.set_allowed(vec![command.into()]);
+        assert!(!processes.retains_for_handoff());
+        let result = processes.invoke(
+            "start_process",
+            &json!({"command":command,"timeout_ms":3000}),
+            1000,
+        );
+        assert_ne!(result["isError"], true, "{result}");
+        let pid = result["structuredContent"]["pid"].as_u64().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while processes.busy_for_update() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!processes.busy_for_update(), "native child did not exit");
+        assert!(
+            processes.retains_for_handoff(),
+            "completed child still owns retained output"
+        );
+        let retained = processes.invoke(
+            "read_process_output",
+            &json!({"pid":pid,"offset":0,"length":100,"timeout_ms":1000}),
+            1000,
+        );
+        assert_ne!(retained["isError"], true, "{retained}");
+        assert!(format!("{result}{retained}").contains("standby-retained"));
+        assert!(
+            processes.retains_for_handoff(),
+            "reading does not revoke an existing output handle"
+        );
+        processes.disconnect().unwrap();
+        assert!(!processes.retains_for_handoff());
+    }
+
     #[test]
     fn native_absolute_offset_gap_and_final_open_line() {
         let mut b = Buffer::default();

@@ -902,6 +902,23 @@ impl Searches {
             Err(_) => true,
         }
     }
+    // Preserve completed, pageable result handles until existing expiry.
+    pub(crate) fn retains_for_handoff(&self) -> bool {
+        match self.sessions.try_lock() {
+            Ok(mut sessions) => {
+                sessions.retain(|_, s| {
+                    s.state.try_lock().map_or(true, |state| {
+                        state.outcome.is_none()
+                            || s.last_read
+                                .try_lock()
+                                .map_or(true, |read| read.elapsed() < MAX_SESSION_AGE)
+                    })
+                });
+                !sessions.is_empty()
+            }
+            Err(_) => true,
+        }
+    }
     /// Cancel every worker from the disconnected generation and wait for
     /// bounded completion; no stale search IDs can cross a reconnect.
     pub(crate) fn close_family_admission(&self) {
