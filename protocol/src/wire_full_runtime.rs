@@ -53,12 +53,15 @@ pub enum FullRuntimeContract {
     OsUserNativeV1,
     #[serde(rename = "linux_root_native_v1")]
     LinuxRootNativeV1,
+    #[serde(rename = "android_accessibility_v1")]
+    AndroidAccessibilityV1,
 }
 impl FullRuntimeContract {
     pub fn for_access_mode(mode: AccessMode) -> Self {
         match mode {
             AccessMode::FullCurrentAccountV1 => Self::OsUserNativeV1,
             AccessMode::FullLinuxRootV1 => Self::LinuxRootNativeV1,
+            AccessMode::AndroidAccessibilityV1 => Self::AndroidAccessibilityV1,
         }
     }
 
@@ -66,6 +69,7 @@ impl FullRuntimeContract {
         match self {
             Self::OsUserNativeV1 => "os_user_native_v1",
             Self::LinuxRootNativeV1 => "linux_root_native_v1",
+            Self::AndroidAccessibilityV1 => "android_accessibility_v1",
         }
     }
 }
