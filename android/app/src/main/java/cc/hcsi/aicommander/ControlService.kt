@@ -277,14 +277,19 @@ class ControlService : AccessibilityService() {
                     require(steps.length() in 1..8)
                     val results = JSONArray()
                     val revision = args.getString("revision")
+                    // Keep a conservative margin under Cloud\'s eight-second wire deadline.
+                    val start = SystemClock.elapsedRealtime()
+                    var timeBudgetReached = false
                     for(i in 0 until steps.length()) {
+                        if (SystemClock.elapsedRealtime()-start>4500L) { timeBudgetReached=true; break }
                         if (!enabled || !unlocked() || !connected() || cancelRequested) break
                         val result = action(steps.getJSONObject(i),revision)
                         results.put(result)
                         if (result.optBoolean("success") != true) break
                         delay(100)
                     }
-                    Wire.text(JSONObject().put("results",results).put("completed",results.length()==steps.length() && results.optJSONObject(results.length()-1)?.optBoolean("success")==true))
+                    Wire.text(JSONObject().put("results",results).put("completed",results.length()==steps.length() && results.optJSONObject(results.length()-1)?.optBoolean("success")==true)
+                        .put("timeBudgetReached",timeBudgetReached))
                 }
                 "android_cancel" -> { cancelRequested = true; Wire.text(JSONObject().put("cancelRequested",true).put("note","A gesture already dispatched may finish; stop locally for immediate session disconnection.")) }
                 "android_status" -> Wire.text(JSONObject().put("active",enabled).put("unlocked",unlocked()).put("capabilities",JSONArray(Wire.tools.toList())))
