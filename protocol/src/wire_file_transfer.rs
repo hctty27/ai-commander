@@ -170,7 +170,9 @@ impl<'a> FileTransferBinaryChunk<'a> {
         frame.push(match context.access_grant.mode() {
             AccessMode::FullCurrentAccountV1 => 1,
             AccessMode::FullLinuxRootV1 => 2,
-            AccessMode::AndroidAccessibilityV1 => return Err("Android runtime cannot encode file transfers"),
+            AccessMode::AndroidAccessibilityV1 => {
+                return Err("Android runtime cannot encode file transfers");
+            }
         });
         frame.extend_from_slice(&[0, 0]);
         for id in [
