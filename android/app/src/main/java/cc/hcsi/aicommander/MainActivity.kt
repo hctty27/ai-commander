@@ -15,6 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.*
@@ -41,58 +42,64 @@ class MainActivity : ComponentActivity() {
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("AI Commander", style=MaterialTheme.typography.headlineLarge)
-                        Text("Android Agent · Preview",style=MaterialTheme.typography.labelLarge)
+                        Text(stringResource(R.string.preview),style=MaterialTheme.typography.labelLarge)
                         Card(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                                Text(status,style=MaterialTheme.typography.titleMedium)
-                                Text("Remote access is off by default. You must start each session here. Stop it from the ongoing notification at any time.")
-                                OutlinedButton(onClick={ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text("Accessibility settings") }
+                                Text(stringResource(when(status) {
+                                    "Ready — remote access stopped" -> R.string.state_ready
+                                    "Connecting…" -> R.string.state_connecting
+                                    "Connected — remote access active" -> R.string.state_connected
+                                    "Disconnected — reconnecting" -> R.string.state_retry
+                                    else -> R.string.state_disabled
+                                }),style=MaterialTheme.typography.titleMedium)
+                                Text(stringResource(R.string.remote_default))
+                                OutlinedButton(onClick={ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text(stringResource(R.string.accessibility_settings)) }
                                 if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
                                     OutlinedButton(onClick={ notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }){Text("Allow session notification")}
                             }
                         }
                         if(paired == null) {
-                            OutlinedTextField(origin,{origin=it},label={Text("Cloud HTTPS origin")},singleLine=true,modifier=Modifier.fillMaxWidth())
-                            Text("Pair only with a Cloud server you trust. Your AI may see visible app content and act while remote access is enabled.")
-                            Button(onClick={ startPair() }, enabled=pairing?.isActive!=true,modifier=Modifier.fillMaxWidth()){Text("Generate pairing code")}
+                            OutlinedTextField(origin,{origin=it},label={Text(stringResource(R.string.origin))},singleLine=true,modifier=Modifier.fillMaxWidth())
+                            Text(stringResource(R.string.pair_trust))
+                            Button(onClick={ startPair() }, enabled=pairing?.isActive!=true,modifier=Modifier.fillMaxWidth()){Text(stringResource(R.string.generate_code))}
                             if(pairingCode.isNotEmpty()) {
-                                Text("Enter this code in your Cloud account",style=MaterialTheme.typography.labelLarge)
+                                Text(stringResource(R.string.enter_code),style=MaterialTheme.typography.labelLarge)
                                 Text(pairingCode,style=MaterialTheme.typography.headlineMedium)
                             }
-                            if(pairing?.isActive==true) OutlinedButton(onClick={pairing?.cancel();pairingCode="";pairingStatus="Pairing cancelled"}){Text("Cancel")}
+                            if(pairing?.isActive==true) OutlinedButton(onClick={pairing?.cancel();pairingCode="";pairingStatus=getString(R.string.pair_cancelled)}){Text(stringResource(R.string.cancel))}
                         } else {
-                            Text("Paired with ${paired?.optString("origin")}",style=MaterialTheme.typography.titleMedium)
-                            Button(onClick={consent=false;showConsent=true},enabled=status.startsWith("Ready"),modifier=Modifier.fillMaxWidth()) { Text("Start remote control") }
-                            FilledTonalButton(onClick={ControlService.instance?.stop()},modifier=Modifier.fillMaxWidth()){Text("Stop remote control")}
-                            OutlinedButton(onClick={ControlService.instance?.stop();store.clear();paired=null;pairingStatus="Local credentials removed. Revoke the device in Cloud as well."}){Text("Forget pairing")}
+                            Text(stringResource(R.string.paired_with,paired?.optString("origin").orEmpty()),style=MaterialTheme.typography.titleMedium)
+                            Button(onClick={consent=false;showConsent=true},enabled=status.startsWith("Ready"),modifier=Modifier.fillMaxWidth()) { Text(stringResource(R.string.start_control)) }
+                            FilledTonalButton(onClick={ControlService.instance?.stop()},modifier=Modifier.fillMaxWidth()){Text(stringResource(R.string.stop_control))}
+                            OutlinedButton(onClick={ControlService.instance?.stop();store.clear();paired=null;pairingStatus=getString(R.string.pair_forget)}){Text(stringResource(R.string.forget_pair))}
                         }
                         if(pairingStatus.isNotEmpty()) Text(pairingStatus)
-                        Text("No local screen recording, password capture, root, shell or file access. Some apps and device system screens may block control. Keep payment and verification steps under your own control.",
+                        Text(stringResource(R.string.safety),
                             style=MaterialTheme.typography.bodySmall)
                     }
                 }
-                if(showConsent) AlertDialog(onDismissRequest={showConsent=false},title={Text("Allow remote control?")},
-                    text={Column { Text("The selected Cloud account will be able to view and control supported foreground apps until you stop the session. Do not expose private accounts or payment screens."); Row {Checkbox(consent,{consent=it});Text("I authorize this session",Modifier.padding(top=14.dp))} }},
-                    confirmButton={Button(enabled=consent,onClick={showConsent=false;paired?.let {ControlService.instance?.start(it)}}){Text("Start")}},
-                    dismissButton={TextButton(onClick={showConsent=false}){Text("Cancel")}})
+                if(showConsent) AlertDialog(onDismissRequest={showConsent=false},title={Text(stringResource(R.string.consent_title))},
+                    text={Column { Text(stringResource(R.string.consent_body)); Row {Checkbox(consent,{consent=it});Text(stringResource(R.string.consent_check),Modifier.padding(top=14.dp))} }},
+                    confirmButton={Button(enabled=consent,onClick={showConsent=false;paired?.let {ControlService.instance?.start(it)}}){Text(stringResource(R.string.start))}},
+                    dismissButton={TextButton(onClick={showConsent=false}){Text(stringResource(R.string.cancel))}})
             }
         }
     }
     private fun startPair() {
-        val endpoint = runCatching { Wire.origin(origin) }.getOrElse { pairingStatus="Enter a valid HTTPS origin";return }
-        pairingCode=""; pairingStatus="Requesting pairing…"
+        val endpoint = runCatching { Wire.origin(origin) }.getOrElse { pairingStatus=getString(R.string.invalid_origin);return }
+        pairingCode=""; pairingStatus=getString(R.string.pair_request)
         pairing = lifecycleScope.launch {
             try {
                 val client=RelayClient()
-                val record=client.pair(endpoint){code->pairingCode=code;pairingStatus="Waiting for approval in Cloud"}
-                pairingStatus="Verifying Cloud authorization…"
+                val record=client.pair(endpoint){code->pairingCode=code;pairingStatus=getString(R.string.pair_wait)}
+                pairingStatus=getString(R.string.pair_verify)
                 client.verify(record)
                 store.save(record)
                 paired=record
-                pairingStatus="Paired. Remote control remains off."
+                pairingStatus=getString(R.string.pair_complete)
                 pairingCode=""
             } catch(e: CancellationException){throw e}
-            catch(_:Exception){pairingStatus="Pairing failed or expired. Check the Cloud version and try again.";pairingCode=""}
+            catch(_:Exception){pairingStatus=getString(R.string.pair_fail);pairingCode=""}
         }
     }
 }
