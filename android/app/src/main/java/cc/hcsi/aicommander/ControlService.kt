@@ -102,13 +102,13 @@ class ControlService : AccessibilityService() {
 
     private fun showNotification() {
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        manager.createNotificationChannel(NotificationChannel("active","Remote control",NotificationManager.IMPORTANCE_LOW))
+        manager.createNotificationChannel(NotificationChannel("active",getString(R.string.notification_channel),NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getBroadcast(this,0,Intent(this,StopReceiver::class.java),PendingIntent.FLAG_IMMUTABLE)
         val open = PendingIntent.getActivity(this,1,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
         manager.notify(notificationId, Notification.Builder(this,"active")
-            .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle("AI Commander remote access")
-            .setContentText("Your AI can see and interact with supported apps. Tap Stop to disconnect.")
-            .setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,"Stop",stop).build()).build())
+            .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle(getString(R.string.notification_title))
+            .setContentText(getString(R.string.notification_message))
+            .setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,getString(R.string.notification_stop),stop).build()).build())
     }
 
     private fun unlocked(): Boolean = !(getSystemService(KEYGUARD_SERVICE) as KeyguardManager).isDeviceLocked &&
@@ -172,6 +172,7 @@ class ControlService : AccessibilityService() {
         takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor, object : TakeScreenshotCallback {
             override fun onSuccess(result: ScreenshotResult) {
                 val buffer = result.hardwareBuffer
+                if (!cont.isActive) { buffer.close(); return }
                 try {
                     val bitmap = Bitmap.wrapHardwareBuffer(buffer,result.colorSpace) ?: error("SCREENSHOT_UNAVAILABLE")
                     val scale = min(1.0, 1080.0/maxOf(bitmap.width,bitmap.height))
