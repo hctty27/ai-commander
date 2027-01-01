@@ -1816,6 +1816,48 @@ impl Drop for Processes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn planned_handoff_keeps_completed_but_readable_process_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut processes = Processes::new(dir.path().canonicalize().unwrap());
+        #[cfg(target_os = "linux")]
+        let command = "printf 'standby-retained\\n'";
+        #[cfg(windows)]
+        let command = "Write-Output 'standby-retained'";
+        processes.set_allowed(vec![command.into()]);
+        assert!(!processes.retains_for_handoff());
+        let result = processes.invoke(
+            "start_process",
+            &json!({"command":command,"timeout_ms":3000}),
+            1000,
+        );
+        assert_ne!(result["isError"], true, "{result}");
+        let pid = result["structuredContent"]["pid"].as_u64().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while processes.busy_for_update() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!processes.busy_for_update(), "native child did not exit");
+        assert!(
+            processes.retains_for_handoff(),
+            "completed child still owns retained output"
+        );
+        let retained = processes.invoke(
+            "read_process_output",
+            &json!({"pid":pid,"offset":0,"length":100,"timeout_ms":1000}),
+            1000,
+        );
+        assert_ne!(retained["isError"], true, "{retained}");
+        assert!(format!("{result}{retained}").contains("standby-retained"));
+        assert!(
+            processes.retains_for_handoff(),
+            "reading does not revoke an existing output handle"
+        );
+        processes.disconnect().unwrap();
+        assert!(!processes.retains_for_handoff());
+    }
+
     #[test]
     fn native_absolute_offset_gap_and_final_open_line() {
         let mut b = Buffer::default();
