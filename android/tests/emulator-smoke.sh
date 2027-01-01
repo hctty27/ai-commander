@@ -34,8 +34,20 @@ assert_ui start 'Accessibility disabled'
 # accessibility service; never do this on a user's physical device.
 adb shell settings put secure enabled_accessibility_services "$app/$app.ControlService"
 adb shell settings put secure accessibility_enabled 1
-sleep 5
-assert_ui ready 'Ready'
+# UIAutomator's own test accessibility connection can temporarily suppress
+# other enabled services; do not use uiautomator dump for the bound-service
+# check. Inspect the system's actual accessibility binding instead.
+for attempt in {1..12}; do
+  sleep 2
+  adb shell dumpsys accessibility > /tmp/android-smoke/accessibility.txt
+  if grep -i -A12 'bound services' /tmp/android-smoke/accessibility.txt | grep -q 'cc.hcsi.aicommander\|AI Commander'; then
+    break
+  fi
+done
+grep -i -A12 'bound services' /tmp/android-smoke/accessibility.txt | grep -q 'cc.hcsi.aicommander\|AI Commander'
+adb shell am start -W -n "$app/.MainActivity"
+sleep 2
+adb exec-out screencap -p > /tmp/android-smoke/ready.png
 adb shell dumpsys meminfo "$app" > /tmp/android-smoke/idle-memory.txt
 adb shell settings put secure enabled_accessibility_services ""
 adb shell settings put secure accessibility_enabled 0
