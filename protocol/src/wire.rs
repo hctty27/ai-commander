@@ -28,12 +28,15 @@ pub enum AccessMode {
     FullCurrentAccountV1,
     #[serde(rename = "full_linux_root_v1")]
     FullLinuxRootV1,
+    #[serde(rename = "android_accessibility_v1")]
+    AndroidAccessibilityV1,
 }
 impl AccessMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::FullCurrentAccountV1 => "full_current_account_v1",
             Self::FullLinuxRootV1 => "full_linux_root_v1",
+            Self::AndroidAccessibilityV1 => "android_accessibility_v1",
         }
     }
 }
