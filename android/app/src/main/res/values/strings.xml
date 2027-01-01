@@ -43,4 +43,15 @@
     <string name="notification_paused">Remote control paused. Unlock and open the app to resume. Tap Stop to disconnect.</string>
     <string name="notification_dim">Remote control active. Display keep-awake is limited to 15 minutes. Tap Stop to disconnect.</string>
     <string name="xiaomi_restricted">Xiaomi / HyperOS: for restricted-settings prompts, open App info → Permission management → top-right ⋮ and follow the system instructions.</string>
+    <string name="power_off">Use system screen timeout</string>
+    <string name="dim_charging_opt_in">Keep display awake while charging, until stopped or unplugged</string>
+    <string name="power_best_effort">Keep-awake is best effort; some phones ignore it. For a dedicated plugged-in phone, Android’s Stay awake while charging setting may be more reliable. Screen stays on, uses power and can heat up. Lock-screen security remains unchanged.</string>
+    <string name="power_screen_settings">Open display settings</string>
+    <string name="power_bounded">Keep-awake requested for up to 15 minutes.</string>
+    <string name="power_charging">Keep-awake requested while charging.</string>
+    <string name="power_charger_required">No charger connected; system timeout applies.</string>
+    <string name="power_unsupported">Keep-awake not supported; system timeout applies.</string>
+    <string name="power_paused_with_lock">Screen slept despite a held keep-awake lock (or power button). UI control is paused.</string>
+    <string name="power_unplugged">Charger disconnected; system timeout applies.</string>
+    <string name="notification_dim_charging">Keep-awake requested while charging. Stop any time; unplugging or sleeping releases it.</string>
 </resources>

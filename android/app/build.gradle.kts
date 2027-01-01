@@ -6,8 +6,8 @@ android {
         applicationId = "cc.hcsi.aicommander"
         minSdk = 30
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1-preview"
+        versionCode = 3
+        versionName = "0.1.2-preview"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; buildConfig = true }

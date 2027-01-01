@@ -45,7 +45,8 @@ class MainActivity : ComponentActivity() {
                 val status by ControlService.state.collectAsState()
                 var consent by remember { mutableStateOf(false) }
                 var showConsent by remember { mutableStateOf(false) }
-                var dimKeepAwake by remember { mutableStateOf(false) }
+                var dimKeepAwake by remember { mutableStateOf(KeepAwakeMode.OFF) }
+                val powerStatus by ControlService.powerState.collectAsState()
                 Surface(Modifier.fillMaxSize()) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -62,6 +63,16 @@ class MainActivity : ComponentActivity() {
                                     else -> R.string.state_disabled
                                 }),style=MaterialTheme.typography.titleMedium)
                                 Text(stringResource(R.string.remote_default))
+                                val powerText = when(powerStatus) {
+                                    "bounded" -> R.string.power_bounded
+                                    "while_charging" -> R.string.power_charging
+                                    "charger_required" -> R.string.power_charger_required
+                                    "unsupported" -> R.string.power_unsupported
+                                    "paused_with_lock" -> R.string.power_paused_with_lock
+                                    "unplugged" -> R.string.power_unplugged
+                                    else -> null
+                                }
+                                powerText?.let { Text(stringResource(it),style=MaterialTheme.typography.bodySmall) }
                                 OutlinedButton(onClick={ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text(stringResource(R.string.accessibility_settings)) }
                                 if (Build.MANUFACTURER.lowercase() in setOf("xiaomi","redmi","poco")) Text(stringResource(R.string.xiaomi_restricted),style=MaterialTheme.typography.bodySmall)
                                 if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
@@ -81,10 +92,10 @@ class MainActivity : ComponentActivity() {
                             Text(stringResource(R.string.paired_with,paired?.optString("origin").orEmpty()),style=MaterialTheme.typography.titleMedium)
                             if (status.startsWith("Paused")) {
                                 Text(stringResource(R.string.paused_hint),style=MaterialTheme.typography.bodySmall)
-                                Row { Checkbox(dimKeepAwake,{dimKeepAwake=it}); Text(stringResource(R.string.dim_opt_in),Modifier.padding(top=14.dp)) }
-                                Button(onClick={val keep=dimKeepAwake;dimKeepAwake=false;ControlService.instance?.resumeLocal(keep)},modifier=Modifier.fillMaxWidth()) { Text(stringResource(R.string.resume_control)) }
+                                KeepAwakeOptions(dimKeepAwake) { dimKeepAwake=it }
+                                Button(onClick={val keep=dimKeepAwake;dimKeepAwake=KeepAwakeMode.OFF;ControlService.instance?.resumeLocal(keep)},modifier=Modifier.fillMaxWidth()) { Text(stringResource(R.string.resume_control)) }
                             } else {
-                                Button(onClick={consent=false;dimKeepAwake=false;showConsent=true},enabled=status.startsWith("Ready"),modifier=Modifier.fillMaxWidth()) { Text(stringResource(R.string.start_control)) }
+                                Button(onClick={consent=false;dimKeepAwake=KeepAwakeMode.OFF;showConsent=true},enabled=status.startsWith("Ready"),modifier=Modifier.fillMaxWidth()) { Text(stringResource(R.string.start_control)) }
                             }
                             FilledTonalButton(onClick={ControlService.instance?.stop()},modifier=Modifier.fillMaxWidth()){Text(stringResource(R.string.stop_control))}
                             OutlinedButton(onClick={ControlService.instance?.stop();store.clear();paired=null;pairingStatus=getString(R.string.pair_forget)}){Text(stringResource(R.string.forget_pair))}
@@ -95,11 +106,19 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 if(showConsent) AlertDialog(onDismissRequest={showConsent=false},title={Text(stringResource(R.string.consent_title))},
-                    text={Column { Text(stringResource(R.string.consent_body)); Row {Checkbox(consent,{consent=it});Text(stringResource(R.string.consent_check),Modifier.padding(top=14.dp))}; Row {Checkbox(dimKeepAwake,{dimKeepAwake=it});Text(stringResource(R.string.dim_opt_in),Modifier.padding(top=14.dp))} }},
-                    confirmButton={Button(enabled=consent,onClick={showConsent=false;val keep=dimKeepAwake;dimKeepAwake=false;paired?.let {ControlService.instance?.start(it,keep)}}){Text(stringResource(R.string.start))}},
+                    text={Column { Text(stringResource(R.string.consent_body)); Row {Checkbox(consent,{consent=it});Text(stringResource(R.string.consent_check),Modifier.padding(top=14.dp))}; KeepAwakeOptions(dimKeepAwake) { dimKeepAwake=it } }},
+                    confirmButton={Button(enabled=consent,onClick={showConsent=false;val keep=dimKeepAwake;dimKeepAwake=KeepAwakeMode.OFF;paired?.let {ControlService.instance?.start(it,keep)}}){Text(stringResource(R.string.start))}},
                     dismissButton={TextButton(onClick={showConsent=false}){Text(stringResource(R.string.cancel))}})
             }
         }
+    }
+    @Composable private fun KeepAwakeOptions(mode: KeepAwakeMode, choose: (KeepAwakeMode)->Unit) {
+        for ((value,label) in listOf(KeepAwakeMode.OFF to R.string.power_off, KeepAwakeMode.BOUNDED to R.string.dim_opt_in,
+            KeepAwakeMode.WHILE_CHARGING to R.string.dim_charging_opt_in)) {
+            Row { RadioButton(mode==value,{choose(value)}); Text(stringResource(label),Modifier.padding(top=14.dp)) }
+        }
+        Text(stringResource(R.string.power_best_effort),style=MaterialTheme.typography.bodySmall)
+        TextButton(onClick={startActivity(Intent(Settings.ACTION_DISPLAY_SETTINGS))}) { Text(stringResource(R.string.power_screen_settings)) }
     }
     private fun startPair() {
         val endpoint = runCatching { Wire.origin(origin) }.getOrElse { pairingStatus=getString(R.string.invalid_origin);return }

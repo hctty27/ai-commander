@@ -63,11 +63,12 @@ class ScreenLifecycleTest {
             // Acquire while unlocked before shortening the device-wide timeout.
             // Otherwise reducing it against stale last-user-activity immediately sleeps.
             shell("input keyevent 224")
-            main { service.start(fake,true) }
+            main { service.start(fake,KeepAwakeMode.BOUNDED) }
             val startStatus = status()
             Log.i("AIC-LifecycleTest","Immediately after start=$startStatus")
             assertTrue("Session not authorized: $startStatus", startStatus.getBoolean("authorizedSession"))
             assertTrue("Dim lock unavailable: $startStatus", startStatus.getLong("keepAwakeRemainingMs")>0)
+            shell("am start -a android.settings.SETTINGS") // foreground another app on disposable emulator
             shell("settings put global stay_on_while_plugged_in 0")
             shell("settings put system screen_off_timeout 1000")
             SystemClock.sleep(6500)
@@ -79,6 +80,9 @@ class ScreenLifecycleTest {
             assertTrue(s.getBoolean("authorizedSession"))
             assertFalse(s.getBoolean("active"))
             assertEquals(0L,s.getLong("keepAwakeRemainingMs"))
+            assertFalse(s.getBoolean("keepAwakeHeld"))
+            assertEquals("bounded",s.getString("lastPauseKeepAwakeMode"))
+            assertTrue(s.getString("lastPauseReason").isNotEmpty())
             val cpuBefore=Process.getElapsedCpuTime()
             SystemClock.sleep(2000)
             s=status()
@@ -89,7 +93,7 @@ class ScreenLifecycleTest {
             waitUntil { status().getBoolean("unlocked") }
             assertTrue("Wake alone must not reauthorize UI",status().getBoolean("requiresLocalResume"))
             assertFalse(status().getBoolean("active"))
-            main { service.resumeLocal(false) }
+            main { service.resumeLocal(KeepAwakeMode.OFF) }
             waitUntil { val x=status(); x.getBoolean("authorizedSession") && !x.getBoolean("requiresLocalResume") }
             assertEquals(0L,status().getLong("keepAwakeRemainingMs"))
             // Verify an ordinary timeout follows the same pause semantics.
@@ -97,8 +101,38 @@ class ScreenLifecycleTest {
             assertFalse(status().getBoolean("active"))
             assertTrue(status().getBoolean("authorizedSession"))
             Log.i("AIC-LifecycleTest","Dim timeout prevention, manual sleep, wake-without-resume, explicit resume, and ordinary timeout passed.")
+            // Verify the dedicated-device option releases when power is disconnected.
+            shell("settings put system screen_off_timeout 60000")
+            shell("dumpsys battery set usb 1")
+            shell("input keyevent 224")
+            shell("wm dismiss-keyguard")
+            waitUntil { status().getBoolean("unlocked") && status().getBoolean("charging") }
+            main { service.resumeLocal(KeepAwakeMode.WHILE_CHARGING) }
+            val persistent = status()
+            assertEquals("while_charging",persistent.getString("keepAwakeMode"))
+            assertTrue(persistent.getBoolean("keepAwakeHeld"))
+            assertEquals(0L,persistent.getLong("keepAwakeRemainingMs"))
+            shell("am start -a android.settings.SETTINGS")
+            shell("settings put system screen_off_timeout 1000")
+            SystemClock.sleep(6500)
+            assertTrue("Charging mode should hold display with another app foreground",status().getBoolean("screenInteractive"))
+            shell("settings put system screen_off_timeout 60000")
+            shell("dumpsys battery unplug")
+            waitUntil { val x=status(); !x.getBoolean("charging") && !x.getBoolean("keepAwakeHeld") }
+            assertEquals("off",status().getString("keepAwakeMode"))
+            assertEquals("unplugged",status().getString("powerState"))
+            shell("dumpsys battery set usb 1")
+            waitUntil {status().getBoolean("charging")}
+            assertFalse("No automatic reacquire after reconnect",status().getBoolean("keepAwakeHeld"))
+            main {service.stop()}
+            main {service.start(fake,KeepAwakeMode.WHILE_CHARGING)}
+            assertTrue(status().getBoolean("keepAwakeHeld"))
+            main {service.stop()}
+            assertFalse(status().getBoolean("keepAwakeHeld"))
+            Log.i("AIC-LifecycleTest","Charging mode, foreground third-party app, unplug/replug, and explicit stop passed.")
         } finally {
             main { service.stop() }
+            shell("dumpsys battery reset")
             shell("input keyevent 224")
             shell("wm dismiss-keyguard")
             if (oldTimeout=="null") shell("settings delete system screen_off_timeout") else shell("settings put system screen_off_timeout $oldTimeout")

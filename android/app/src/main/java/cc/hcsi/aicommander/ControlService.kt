@@ -6,6 +6,7 @@ import android.app.*
 import android.content.*
 import android.graphics.*
 import android.os.*
+import android.provider.Settings
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -25,10 +26,13 @@ class StopReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) { ControlService.instance?.stop() }
 }
 
+internal enum class KeepAwakeMode(val wire: String) { OFF("off"), BOUNDED("bounded"), WHILE_CHARGING("while_charging") }
+
 class ControlService : AccessibilityService() {
     companion object {
         @Volatile internal var instance: ControlService? = null
         internal val state = MutableStateFlow("Accessibility disabled")
+        internal val powerState = MutableStateFlow("off")
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var session: Job? = null
@@ -40,6 +44,11 @@ class ControlService : AccessibilityService() {
     private var keepAwakeTimer: Job? = null
     private var keepAwakeUntil = 0L
     private val keepAwakeMs = 15 * 60_000L
+    private var keepAwakeMode = KeepAwakeMode.OFF
+    private var lastPauseReason = ""
+    private var lastPauseHeld = false
+    private var lastPauseMode = KeepAwakeMode.OFF
+    private var lastPauseRemaining = 0L
     private var epoch = ""
     private var revisionCounter = 0L
     private var cancelRequested = false
@@ -50,7 +59,14 @@ class ControlService : AccessibilityService() {
     private val screenEvents = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when(intent?.action) {
-                Intent.ACTION_SCREEN_OFF -> pauseForScreen()
+                Intent.ACTION_SCREEN_OFF -> pauseForScreen("screen_off")
+                Intent.ACTION_POWER_DISCONNECTED -> {
+                    if (keepAwakeMode == KeepAwakeMode.WHILE_CHARGING) {
+                        releaseKeepAwake()
+                        powerState.value = "unplugged"
+                        if (policy.authorized) showNotification()
+                    }
+                }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     // Never resume or re-acquire a wake lock automatically.
                     if (policy.authorized && !screenSafe()) pauseForScreen()
@@ -65,6 +81,7 @@ class ControlService : AccessibilityService() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
         })
     }
 
@@ -75,19 +92,21 @@ class ControlService : AccessibilityService() {
     override fun onDestroy() { stop(); instance = null; scope.cancel(); unregisterReceiver(screenEvents); screenshotExecutor.shutdownNow(); super.onDestroy() }
 
     /** Must be called by the app UI after explicit local consent. */
-    internal fun start(record: JSONObject, dimKeepAwake: Boolean = false) {
+    internal fun start(record: JSONObject, dimKeepAwake: KeepAwakeMode = KeepAwakeMode.OFF) {
         if (!notificationAvailable() || !policy.start(screenSafe())) return
         currentRecord = JSONObject(record.toString())
         cancelRequested = false
-        if (dimKeepAwake) acquireKeepAwake()
+        clearPauseDiagnostic()
+        acquireKeepAwake(dimKeepAwake)
         connectFresh()
     }
 
     /** Local-only resume, after the owner has unlocked the handset. */
-    internal fun resumeLocal(dimKeepAwake: Boolean = false) {
+    internal fun resumeLocal(dimKeepAwake: KeepAwakeMode = KeepAwakeMode.OFF) {
         if (currentRecord == null || !notificationAvailable() || !policy.resume(screenSafe())) return
         cancelRequested = false
-        if (dimKeepAwake) acquireKeepAwake()
+        clearPauseDiagnostic()
+        acquireKeepAwake(dimKeepAwake)
         // A new authenticated session generation retires any queued old jobs.
         connectFresh()
     }
@@ -164,12 +183,17 @@ class ControlService : AccessibilityService() {
         old?.cancel()
     }
 
-    private fun pauseForScreen() {
+    private fun pauseForScreen(reason: String = "screen_not_safe") {
         if (!policy.authorized) return
         if (policy.pause()) {
             epoch = UUID.randomUUID().toString()
             cancelRequested = true
+            lastPauseReason = reason
+            lastPauseHeld = keepAwake?.isHeld == true
+            lastPauseMode = keepAwakeMode
+            lastPauseRemaining = keepAwakeRemaining()
             releaseKeepAwake()
+            if (lastPauseHeld) powerState.value = "paused_with_lock"
             updateState()
             showNotification()
         }
@@ -185,38 +209,59 @@ class ControlService : AccessibilityService() {
         }
     }
 
+    private fun clearPauseDiagnostic() {
+        lastPauseReason = ""; lastPauseHeld = false
+        lastPauseMode = KeepAwakeMode.OFF; lastPauseRemaining = 0L
+    }
+    private fun plugged(): Int =
+        registerReceiver(null,IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.getIntExtra(BatteryManager.EXTRA_PLUGGED,0) ?: 0
+
     @Suppress("DEPRECATION")
-    private fun acquireKeepAwake() {
+    private fun acquireKeepAwake(mode: KeepAwakeMode) {
         releaseKeepAwake()
-        if (!policy.canExecute(screenSafe())) return
+        if (mode == KeepAwakeMode.OFF || !policy.canExecute(screenSafe())) return
+        if (mode == KeepAwakeMode.WHILE_CHARGING && plugged() == 0) {
+            powerState.value = "charger_required"; return
+        }
         val pm = getSystemService(POWER_SERVICE) as PowerManager
-        if (!pm.isWakeLockLevelSupported(PowerManager.SCREEN_DIM_WAKE_LOCK)) return
-        // FLAG_KEEP_SCREEN_ON only applies to our Activity; authorized tasks
-        // occur in other apps. Screen dim lock is bounded and never wakes the
-        // display: no ACQUIRE_CAUSES_WAKEUP, no ON_AFTER_RELEASE flags.
+        if (!pm.isWakeLockLevelSupported(PowerManager.SCREEN_DIM_WAKE_LOCK)) {
+            powerState.value = "unsupported"; return
+        }
+        // This is best effort, not guaranteed by OEM power policies. No wake
+        // flags, overlays, simulated input, or setting changes.
         try {
-            keepAwake = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK,"$packageName:authorized-dim").apply {
-                setReferenceCounted(false)
-                acquire(keepAwakeMs)
+            val lock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK,"$packageName:authorized-dim")
+            lock.setReferenceCounted(false)
+            keepAwake = lock
+            keepAwakeMode = mode
+            if (mode == KeepAwakeMode.BOUNDED) {
+                lock.acquire(keepAwakeMs)
+                keepAwakeUntil = SystemClock.elapsedRealtime()+keepAwakeMs
+                keepAwakeTimer = scope.launch {
+                    delay(keepAwakeMs)
+                    keepAwakeTimer = null
+                    releaseKeepAwake()
+                    if (policy.authorized) showNotification()
+                }
+            } else {
+                lock.acquire()
             }
-            keepAwakeUntil = SystemClock.elapsedRealtime()+keepAwakeMs
-            keepAwakeTimer = scope.launch {
-                delay(keepAwakeMs)
-                keepAwakeTimer = null
-                releaseKeepAwake()
-                if (policy.authorized) showNotification()
-            }
-        } catch (_: Exception) { releaseKeepAwake() }
+            powerState.value = mode.wire
+        } catch (_: Exception) {
+            releaseKeepAwake(); powerState.value = "unsupported"
+        }
     }
 
     private fun releaseKeepAwake() {
         keepAwakeTimer?.cancel(); keepAwakeTimer = null
         keepAwake?.let { if (it.isHeld) runCatching { it.release() } }
-        keepAwake = null; keepAwakeUntil = 0L
+        keepAwake = null; keepAwakeUntil = 0L; keepAwakeMode = KeepAwakeMode.OFF
+        powerState.value = "off"
     }
 
     private fun keepAwakeRemaining(): Long =
-        if (keepAwake?.isHeld == true) (keepAwakeUntil-SystemClock.elapsedRealtime()).coerceAtLeast(0) else 0L
+        if (keepAwake?.isHeld == true && keepAwakeMode == KeepAwakeMode.BOUNDED)
+            (keepAwakeUntil-SystemClock.elapsedRealtime()).coerceAtLeast(0) else 0L
 
     private fun notificationAvailable(): Boolean =
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).let { manager ->
@@ -233,6 +278,7 @@ class ControlService : AccessibilityService() {
             .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle(getString(R.string.notification_title))
             .setContentText(getString(when {
                 policy.paused -> R.string.notification_paused
+                keepAwakeMode == KeepAwakeMode.WHILE_CHARGING && keepAwake?.isHeld == true -> R.string.notification_dim_charging
                 keepAwakeRemaining() > 0 -> R.string.notification_dim
                 else -> R.string.notification_message
             }))
@@ -250,6 +296,14 @@ class ControlService : AccessibilityService() {
         .put("authorizedSession",policy.authorized).put("connected",socketReady).put("unlocked",screenSafe())
         .put("screenInteractive",interactive()).put("deviceLocked",locked())
         .put("requiresLocalResume",policy.paused).put("keepAwakeRemainingMs",keepAwakeRemaining())
+        .put("keepAwakeMode",keepAwakeMode.wire).put("keepAwakeHeld",keepAwake?.isHeld == true)
+        .put("powerState",powerState.value).put("lastPauseReason",lastPauseReason)
+        .put("lastPauseKeepAwakeHeld",lastPauseHeld).put("lastPauseKeepAwakeMode",lastPauseMode.wire)
+        .put("lastPauseKeepAwakeRemainingMs",lastPauseRemaining)
+        .put("charging",plugged() != 0)
+        .put("powerSaveMode",(getSystemService(POWER_SERVICE) as PowerManager).isPowerSaveMode)
+        .put("screenTimeoutMs",Settings.System.getLong(contentResolver,Settings.System.SCREEN_OFF_TIMEOUT,-1))
+        .put("stayAwakeWhileCharging",(Settings.Global.getInt(contentResolver,Settings.Global.STAY_ON_WHILE_PLUGGED_IN,0) and plugged()) != 0)
         .put("capabilities",JSONArray(Wire.tools.toList()))
     private fun permitted(pkg: String): Boolean = pkg.isNotBlank() && pkg != packageName &&
         pkg != "android" && pkg != "com.android.settings" && pkg != "com.android.systemui" &&

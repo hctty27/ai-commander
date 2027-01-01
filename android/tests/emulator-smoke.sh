@@ -15,8 +15,13 @@ assert_ui() {
   for attempt in {1..5}; do
     adb shell am start -W -n "$app/.MainActivity"
     sleep 4
-    adb shell uiautomator dump "/sdcard/ai-commander-smoke-$name.xml"
-    adb pull "/sdcard/ai-commander-smoke-$name.xml" "/tmp/android-smoke/$name.xml"
+    adb shell rm -f "/sdcard/ai-commander-smoke-$name.xml"
+    if ! adb shell uiautomator dump "/sdcard/ai-commander-smoke-$name.xml" || ! adb pull "/sdcard/ai-commander-smoke-$name.xml" "/tmp/android-smoke/$name.xml"; then
+      # UIAutomator occasionally reports a null root on cold emulator launch.
+      # Do not accept a missing/stale tree; retry the actual foreground screen.
+      adb exec-out screencap -p > "/tmp/android-smoke/$name-retry.png"
+      continue
+    fi
     adb exec-out screencap -p > "/tmp/android-smoke/$name.png"
     if grep -q 'package="cc.hcsi.aicommander"' "/tmp/android-smoke/$name.xml" && grep -q "$expected" "/tmp/android-smoke/$name.xml"; then
       return 0

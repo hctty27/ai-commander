@@ -43,4 +43,15 @@
     <string name="notification_paused">远程控制已暂停。解锁并打开应用恢复，点击停止可断开。</string>
     <string name="notification_dim">远程控制已开启。保持亮屏最多 15 分钟，点击停止可断开。</string>
     <string name="xiaomi_restricted">小米 / HyperOS：如提示受限设置，请打开应用信息 → 权限管理 → 右上角 ⋮，按系统指引授权。</string>
+    <string name="power_off">按系统休眠时间熄屏</string>
+    <string name="dim_charging_opt_in">充电时持续保屏，停止或拔掉充电器时结束</string>
+    <string name="power_best_effort">保屏效果取决于系统，部分手机可能忽略。备用机插电时可在系统开发者选项开启“充电时屏幕不休眠”。亮屏会耗电、发热；不会更改锁屏安全设置。</string>
+    <string name="power_screen_settings">打开显示设置</string>
+    <string name="power_bounded">已请求保屏，最多 15 分钟。</string>
+    <string name="power_charging">已请求充电时持续保屏。</string>
+    <string name="power_charger_required">未连接充电器，将按系统休眠时间熄屏。</string>
+    <string name="power_unsupported">系统不支持保屏，将按系统休眠时间熄屏。</string>
+    <string name="power_paused_with_lock">保屏锁仍被持有时发生熄屏（或按了电源键），界面操作已暂停。</string>
+    <string name="power_unplugged">已断开充电器，将按系统休眠时间熄屏。</string>
+    <string name="notification_dim_charging">已请求充电时保屏。随时可停止；拔掉充电器或熄屏将释放。</string>
 </resources>
