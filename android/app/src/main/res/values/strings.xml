@@ -36,4 +36,11 @@
     <string name="notification_message">Your AI can see and interact with supported apps. Tap Stop to disconnect.</string>
     <string name="notification_stop">Stop</string>
     <string name="notification_channel">Remote control</string>
+    <string name="state_paused">Paused — unlock and resume locally</string>
+    <string name="paused_hint">The session can stay connected while the display is off, if Android permits. UI operations are paused until you unlock and resume here. Actions are never replayed.</string>
+    <string name="resume_control">Resume remote control</string>
+    <string name="dim_opt_in">Keep display awake (dim if possible), up to 15 minutes. The power button still sleeps the phone.</string>
+    <string name="notification_paused">Remote control paused. Unlock and open the app to resume. Tap Stop to disconnect.</string>
+    <string name="notification_dim">Remote control active. Display keep-awake is limited to 15 minutes. Tap Stop to disconnect.</string>
+    <string name="xiaomi_restricted">Xiaomi / HyperOS: for restricted-settings prompts, open App info → Permission management → top-right ⋮ and follow the system instructions.</string>
 </resources>

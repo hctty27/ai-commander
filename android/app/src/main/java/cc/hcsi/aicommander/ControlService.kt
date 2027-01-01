@@ -33,7 +33,13 @@ class ControlService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var session: Job? = null
     private var sessionId = ""
-    private var enabled = false
+    private val policy = SessionPolicy()
+    private var currentRecord: JSONObject? = null
+    private var socketReady = false
+    private var keepAwake: PowerManager.WakeLock? = null
+    private var keepAwakeTimer: Job? = null
+    private var keepAwakeUntil = 0L
+    private val keepAwakeMs = 15 * 60_000L
     private var epoch = ""
     private var revisionCounter = 0L
     private var cancelRequested = false
@@ -41,79 +47,210 @@ class ControlService : AccessibilityService() {
     private val guard = ReplayGuard()
     private val notificationId = 12
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
-    private val screenOff = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) { stop() }
+    private val screenEvents = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when(intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> pauseForScreen()
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    // Never resume or re-acquire a wake lock automatically.
+                    if (policy.authorized && !screenSafe()) pauseForScreen()
+                    updateState()
+                }
+            }
+        }
     }
-    override fun onCreate() { super.onCreate(); registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF)) }
+    override fun onCreate() {
+        super.onCreate()
+        registerReceiver(screenEvents,IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        })
+    }
 
     override fun onServiceConnected() { instance = this; state.value = "Ready — remote access stopped" }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) { revisionCounter++ }
     override fun onInterrupt() { stop() }
     override fun onUnbind(intent: Intent?): Boolean { stop(); instance = null; state.value = "Accessibility disabled"; return super.onUnbind(intent) }
-    override fun onDestroy() { stop(); instance = null; scope.cancel(); unregisterReceiver(screenOff); screenshotExecutor.shutdownNow(); super.onDestroy() }
+    override fun onDestroy() { stop(); instance = null; scope.cancel(); unregisterReceiver(screenEvents); screenshotExecutor.shutdownNow(); super.onDestroy() }
 
-    /** Must be called by the app UI after a local user explicitly chooses Start. */
-    internal fun start(record: JSONObject) {
-        if (enabled || !notificationAvailable() || !unlocked()) return
-        enabled = true
+    /** Must be called by the app UI after explicit local consent. */
+    internal fun start(record: JSONObject, dimKeepAwake: Boolean = false) {
+        if (!notificationAvailable() || !policy.start(screenSafe())) return
+        currentRecord = JSONObject(record.toString())
         cancelRequested = false
+        if (dimKeepAwake) acquireKeepAwake()
+        connectFresh()
+    }
+
+    /** Local-only resume, after the owner has unlocked the handset. */
+    internal fun resumeLocal(dimKeepAwake: Boolean = false) {
+        if (currentRecord == null || !notificationAvailable() || !policy.resume(screenSafe())) return
+        cancelRequested = false
+        if (dimKeepAwake) acquireKeepAwake()
+        // A new authenticated session generation retires any queued old jobs.
+        connectFresh()
+    }
+
+    private fun connectFresh() {
+        val record = currentRecord ?: return
         val localSession = UUID.randomUUID().toString()
         sessionId = localSession
+        session?.cancel()
+        socketReady = false
+        connected = { false }
+        epoch = UUID.randomUUID().toString()
+        updateState(connecting = true)
         showNotification()
         session = scope.launch {
             val relay = RelayClient()
             var wait = 1000L
             try {
-                while (enabled && isActive) {
-                    if (!unlocked()) { stop(); break }
+                while (policy.authorized && isActive && sessionId == localSession) {
+                    if (!screenSafe()) pauseForScreen()
                     epoch = UUID.randomUUID().toString()
-                    state.value = "Connecting…"
+                    updateState(connecting = true)
                     try {
-                        relay.run(record,guard,{ state.value = "Connected — remote access active"; wait = 1000L }) { tool,args,link ->
-                            connected = link
-                            if (!enabled || !unlocked() || !connected()) Wire.error("LOCAL_ACCESS_STOPPED") else handle(tool,args)
+                        relay.run(record,guard,{
+                            if (sessionId == localSession) {
+                                socketReady = true
+                                updateState()
+                                wait = 1000L
+                            }
+                        }) { tool,args,link ->
+                            if (sessionId == localSession) connected = link
+                            if (!policy.authorized || !connected() || sessionId != localSession || !notificationAvailable()) {
+                                if (sessionId == localSession && !notificationAvailable()) stop()
+                                Wire.error("LOCAL_ACCESS_STOPPED")
+                            }
+                            else {
+                                if (!screenSafe()) pauseForScreen()
+                                // Status and cancellation are non-UI operations. All screen data,
+                                // app enumeration/launch, clicks and typing fail closed while paused.
+                                if (tool !in setOf("android_status","android_cancel") && !executionAllowed())
+                                    Wire.error("LOCAL_ACCESS_PAUSED")
+                                else handle(tool,args)
+                            }
                         }
                     } catch (e: CancellationException) { throw e }
                     catch (_: RelayRevoked) { break }
-                    catch (_: Exception) { state.value = "Disconnected — reconnecting" }
+                    catch (_: Exception) { if (sessionId == localSession) { socketReady=false; updateState() } }
+                    if (sessionId != localSession) break
+                    socketReady=false
                     epoch = ""
                     delay(wait)
                     wait = (wait * 2).coerceAtMost(30000L)
                 }
             } finally {
                 if (sessionId == localSession) {
-                enabled = false; epoch = ""
-                (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(notificationId)
-                state.value = "Ready — remote access stopped"
+                    stopLocalState()
                 }
             }
         }
     }
 
-    internal fun stop() {
-        enabled = false; epoch = ""; sessionId = ""; cancelRequested = true
-        session?.cancel(); session = null
+    private fun stopLocalState() {
+        policy.stop(); epoch = ""; sessionId = ""; cancelRequested = true
+        socketReady = false; connected = { false }; currentRecord = null
+        releaseKeepAwake()
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(notificationId)
         if (instance === this) state.value = "Ready — remote access stopped"
     }
+
+    internal fun stop() {
+        val old = session
+        session = null
+        stopLocalState()
+        old?.cancel()
+    }
+
+    private fun pauseForScreen() {
+        if (!policy.authorized) return
+        if (policy.pause()) {
+            epoch = UUID.randomUUID().toString()
+            cancelRequested = true
+            releaseKeepAwake()
+            updateState()
+            showNotification()
+        }
+    }
+
+    private fun updateState(connecting: Boolean = false) {
+        state.value = when {
+            !policy.authorized -> "Ready — remote access stopped"
+            policy.paused -> "Paused — unlock and resume locally"
+            socketReady -> "Connected — remote access active"
+            connecting -> "Connecting…"
+            else -> "Disconnected — reconnecting"
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireKeepAwake() {
+        releaseKeepAwake()
+        if (!policy.canExecute(screenSafe())) return
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        if (!pm.isWakeLockLevelSupported(PowerManager.SCREEN_DIM_WAKE_LOCK)) return
+        // FLAG_KEEP_SCREEN_ON only applies to our Activity; authorized tasks
+        // occur in other apps. Screen dim lock is bounded and never wakes the
+        // display: no ACQUIRE_CAUSES_WAKEUP, no ON_AFTER_RELEASE flags.
+        try {
+            keepAwake = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK,"$packageName:authorized-dim").apply {
+                setReferenceCounted(false)
+                acquire(keepAwakeMs)
+            }
+            keepAwakeUntil = SystemClock.elapsedRealtime()+keepAwakeMs
+            keepAwakeTimer = scope.launch {
+                delay(keepAwakeMs)
+                keepAwakeTimer = null
+                releaseKeepAwake()
+                if (policy.authorized) showNotification()
+            }
+        } catch (_: Exception) { releaseKeepAwake() }
+    }
+
+    private fun releaseKeepAwake() {
+        keepAwakeTimer?.cancel(); keepAwakeTimer = null
+        keepAwake?.let { if (it.isHeld) runCatching { it.release() } }
+        keepAwake = null; keepAwakeUntil = 0L
+    }
+
+    private fun keepAwakeRemaining(): Long =
+        if (keepAwake?.isHeld == true) (keepAwakeUntil-SystemClock.elapsedRealtime()).coerceAtLeast(0) else 0L
+
     private fun notificationAvailable(): Boolean =
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).let { manager ->
             manager.areNotificationsEnabled() && manager.getNotificationChannel("active")?.importance != NotificationManager.IMPORTANCE_NONE
         }
 
     private fun showNotification() {
+        if (!notificationAvailable()) return
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(NotificationChannel("active",getString(R.string.notification_channel),NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getBroadcast(this,0,Intent(this,StopReceiver::class.java),PendingIntent.FLAG_IMMUTABLE)
         val open = PendingIntent.getActivity(this,1,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
         manager.notify(notificationId, Notification.Builder(this,"active")
             .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_message))
+            .setContentText(getString(when {
+                policy.paused -> R.string.notification_paused
+                keepAwakeRemaining() > 0 -> R.string.notification_dim
+                else -> R.string.notification_message
+            }))
             .setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,getString(R.string.notification_stop),stop).build()).build())
     }
 
-    private fun unlocked(): Boolean = !(getSystemService(KEYGUARD_SERVICE) as KeyguardManager).isDeviceLocked &&
-        (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+    private fun interactive(): Boolean = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+    private fun locked(): Boolean = (getSystemService(KEYGUARD_SERVICE) as KeyguardManager).let {
+        it.isDeviceLocked || it.isKeyguardLocked
+    }
+    private fun screenSafe(): Boolean = interactive() && !locked()
+    private fun executionAllowed(): Boolean = policy.canExecute(screenSafe()) && connected()
+    internal fun localStatusForTest(): JSONObject = status()
+    private fun status(): JSONObject = JSONObject().put("active",policy.canExecute(screenSafe()) && socketReady)
+        .put("authorizedSession",policy.authorized).put("connected",socketReady).put("unlocked",screenSafe())
+        .put("screenInteractive",interactive()).put("deviceLocked",locked())
+        .put("requiresLocalResume",policy.paused).put("keepAwakeRemainingMs",keepAwakeRemaining())
+        .put("capabilities",JSONArray(Wire.tools.toList()))
     private fun permitted(pkg: String): Boolean = pkg.isNotBlank() && pkg != packageName &&
         pkg != "android" && pkg != "com.android.settings" && pkg != "com.android.systemui" &&
         !pkg.contains("permissioncontroller",true) && !pkg.contains("packageinstaller",true) &&
@@ -123,7 +260,7 @@ class ControlService : AccessibilityService() {
         fun close() { nodes.values.forEach { if (it !== root) it.recycle() }; root.recycle() }
     }
     private fun tree(): Tree {
-        check(enabled && unlocked() && connected()) { "LOCAL_ACCESS_STOPPED" }
+        check(executionAllowed()) { "LOCAL_ACCESS_PAUSED" }
         val root = rootInActiveWindow ?: error("NO_ACTIVE_WINDOW")
         val pkg = root.packageName?.toString().orEmpty()
         if (!permitted(pkg)) { root.recycle(); error("PROTECTED_WINDOW") }
@@ -203,7 +340,7 @@ class ControlService : AccessibilityService() {
             // Reject stale screenshot if the active window changed while the capture was in flight.
             val check = tree()
             try {
-                if (check.revision != current.revision || !enabled || !unlocked() || !connected()) return Wire.error("PAGE_CHANGED")
+                if (check.revision != current.revision || !executionAllowed()) return Wire.error("PAGE_CHANGED")
             } finally { check.close() }
             val image = pic.optString("data")
             if (image.isEmpty()) return Wire.text(result.put("screenshotError",pic.optString("error")))
@@ -234,7 +371,7 @@ class ControlService : AccessibilityService() {
     private suspend fun action(args: JSONObject, expected: String): JSONObject {
         val tree = tree()
         try {
-            if (tree.revision != expected || !enabled || !unlocked() || !connected() || cancelRequested) return JSONObject().put("error","PAGE_CHANGED_OR_CANCELLED")
+            if (tree.revision != expected || !executionAllowed() || cancelRequested) return JSONObject().put("error","PAGE_CHANGED_OR_CANCELLED")
             val node = tree.nodes[args.optString("nodeId")]
             val name = args.getString("action")
             val ok = when(name) {
@@ -285,7 +422,7 @@ class ControlService : AccessibilityService() {
                     var timeBudgetReached = false
                     for(i in 0 until steps.length()) {
                         if (SystemClock.elapsedRealtime()-start>4500L) { timeBudgetReached=true; break }
-                        if (!enabled || !unlocked() || !connected() || cancelRequested) break
+                        if (!executionAllowed() || cancelRequested) break
                         val result = action(steps.getJSONObject(i),revision)
                         results.put(result)
                         if (result.optBoolean("success") != true) break
@@ -295,13 +432,13 @@ class ControlService : AccessibilityService() {
                         .put("timeBudgetReached",timeBudgetReached))
                 }
                 "android_cancel" -> { cancelRequested = true; Wire.text(JSONObject().put("cancelRequested",true).put("note","A gesture already dispatched may finish. Further actions are paused until a fresh snapshot; stop locally for immediate session disconnection.")) }
-                "android_status" -> Wire.text(JSONObject().put("active",enabled).put("unlocked",unlocked()).put("capabilities",JSONArray(Wire.tools.toList())))
+                "android_status" -> Wire.text(status())
                 else -> Wire.error("UNSUPPORTED_TOOL")
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             // Do not leak exception messages containing input text or view contents.
-            Wire.error(if(e.message in setOf("PROTECTED_WINDOW","PASSWORD_WINDOW","NO_ACTIVE_WINDOW","LOCAL_ACCESS_STOPPED")) e.message!! else "ACTION_FAILED")
+            Wire.error(if(e.message in setOf("PROTECTED_WINDOW","PASSWORD_WINDOW","NO_ACTIVE_WINDOW","LOCAL_ACCESS_STOPPED","LOCAL_ACCESS_PAUSED")) e.message!! else "ACTION_FAILED")
         }
     }
 }

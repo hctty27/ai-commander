@@ -49,6 +49,15 @@ adb shell am start -W -n "$app/.MainActivity"
 sleep 2
 adb exec-out screencap -p > /tmp/android-smoke/ready.png
 adb shell dumpsys meminfo "$app" > /tmp/android-smoke/idle-memory.txt
+# Use the actual accessibility service and real screen lifecycle in a
+# disposable emulator. Test instrumentation alone can simulate local consent.
+test_apk=$(find /tmp/android-instrumentation -name '*.apk' | head -1)
+test -n "$test_apk"
+adb install "$test_apk"
+adb shell pm grant "$app" android.permission.POST_NOTIFICATIONS
+adb shell am instrument -w -r "$app.test/androidx.test.runner.AndroidJUnitRunner" | tee /tmp/android-smoke/lifecycle.txt
+grep -q 'OK (1 test)' /tmp/android-smoke/lifecycle.txt
+adb logcat -d -s AIC-LifecycleTest:I > /tmp/android-smoke/lifecycle-metrics.txt
 adb shell settings delete secure enabled_accessibility_services
 adb shell settings put secure accessibility_enabled 0
 adb shell am force-stop "$app"

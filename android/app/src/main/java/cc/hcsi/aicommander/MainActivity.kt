@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.WindowInsetsController
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,10 +36,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         paired = store.read()
         setContent {
-            MaterialTheme(colorScheme=if(isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+            val dark = isSystemInDarkTheme()
+            SideEffect {
+                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask,mask)
+            }
+            MaterialTheme(colorScheme=if(dark) darkColorScheme() else lightColorScheme()) {
                 val status by ControlService.state.collectAsState()
                 var consent by remember { mutableStateOf(false) }
                 var showConsent by remember { mutableStateOf(false) }
+                var dimKeepAwake by remember { mutableStateOf(false) }
                 Surface(Modifier.fillMaxSize()) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -51,10 +58,12 @@ class MainActivity : ComponentActivity() {
                                     "Connecting…" -> R.string.state_connecting
                                     "Connected — remote access active" -> R.string.state_connected
                                     "Disconnected — reconnecting" -> R.string.state_retry
+                                    "Paused — unlock and resume locally" -> R.string.state_paused
                                     else -> R.string.state_disabled
                                 }),style=MaterialTheme.typography.titleMedium)
                                 Text(stringResource(R.string.remote_default))
                                 OutlinedButton(onClick={ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text(stringResource(R.string.accessibility_settings)) }
+                                if (Build.MANUFACTURER.lowercase() in setOf("xiaomi","redmi","poco")) Text(stringResource(R.string.xiaomi_restricted),style=MaterialTheme.typography.bodySmall)
                                 if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
                                     OutlinedButton(onClick={ notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }){Text(stringResource(R.string.notification_permission))}
                             }
@@ -70,7 +79,13 @@ class MainActivity : ComponentActivity() {
                             if(pairing?.isActive==true) OutlinedButton(onClick={pairing?.cancel();pairingCode="";pairingStatus=getString(R.string.pair_cancelled)}){Text(stringResource(R.string.cancel))}
                         } else {
                             Text(stringResource(R.string.paired_with,paired?.optString("origin").orEmpty()),style=MaterialTheme.typography.titleMedium)
-                            Button(onClick={consent=false;showConsent=true},enabled=status.startsWith("Ready"),modifier=Modifier.fillMaxWidth()) { Text(stringResource(R.string.start_control)) }
+                            if (status.startsWith("Paused")) {
+                                Text(stringResource(R.string.paused_hint),style=MaterialTheme.typography.bodySmall)
+                                Row { Checkbox(dimKeepAwake,{dimKeepAwake=it}); Text(stringResource(R.string.dim_opt_in),Modifier.padding(top=14.dp)) }
+                                Button(onClick={val keep=dimKeepAwake;dimKeepAwake=false;ControlService.instance?.resumeLocal(keep)},modifier=Modifier.fillMaxWidth()) { Text(stringResource(R.string.resume_control)) }
+                            } else {
+                                Button(onClick={consent=false;dimKeepAwake=false;showConsent=true},enabled=status.startsWith("Ready"),modifier=Modifier.fillMaxWidth()) { Text(stringResource(R.string.start_control)) }
+                            }
                             FilledTonalButton(onClick={ControlService.instance?.stop()},modifier=Modifier.fillMaxWidth()){Text(stringResource(R.string.stop_control))}
                             OutlinedButton(onClick={ControlService.instance?.stop();store.clear();paired=null;pairingStatus=getString(R.string.pair_forget)}){Text(stringResource(R.string.forget_pair))}
                         }
@@ -80,8 +95,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 if(showConsent) AlertDialog(onDismissRequest={showConsent=false},title={Text(stringResource(R.string.consent_title))},
-                    text={Column { Text(stringResource(R.string.consent_body)); Row {Checkbox(consent,{consent=it});Text(stringResource(R.string.consent_check),Modifier.padding(top=14.dp))} }},
-                    confirmButton={Button(enabled=consent,onClick={showConsent=false;paired?.let {ControlService.instance?.start(it)}}){Text(stringResource(R.string.start))}},
+                    text={Column { Text(stringResource(R.string.consent_body)); Row {Checkbox(consent,{consent=it});Text(stringResource(R.string.consent_check),Modifier.padding(top=14.dp))}; Row {Checkbox(dimKeepAwake,{dimKeepAwake=it});Text(stringResource(R.string.dim_opt_in),Modifier.padding(top=14.dp))} }},
+                    confirmButton={Button(enabled=consent,onClick={showConsent=false;val keep=dimKeepAwake;dimKeepAwake=false;paired?.let {ControlService.instance?.start(it,keep)}}){Text(stringResource(R.string.start))}},
                     dismissButton={TextButton(onClick={showConsent=false}){Text(stringResource(R.string.cancel))}})
             }
         }
@@ -97,7 +112,7 @@ class MainActivity : ComponentActivity() {
                 client.verify(record)
                 store.save(record)
                 paired=record
-                pairingStatus=getString(R.string.pair_complete)
+                pairingStatus=""
                 pairingCode=""
             } catch(e: CancellationException){throw e}
             catch(_:Exception){pairingStatus=getString(R.string.pair_fail);pairingCode=""}

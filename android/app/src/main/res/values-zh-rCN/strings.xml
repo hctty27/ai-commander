@@ -36,4 +36,11 @@
     <string name="notification_message">AI 可以查看和操作受支持的应用。点击停止断开连接。</string>
     <string name="notification_stop">停止</string>
     <string name="notification_channel">远程控制</string>
+    <string name="state_paused">已暂停 · 解锁后在手机上恢复</string>
+    <string name="paused_hint">系统允许时，熄屏期间可保持连接；解锁后需在此恢复，才可操作界面。不会重放旧操作。</string>
+    <string name="resume_control">恢复远程控制</string>
+    <string name="dim_opt_in">任务期间保持亮屏（系统允许时变暗），最多 15 分钟。电源键仍可熄屏。</string>
+    <string name="notification_paused">远程控制已暂停。解锁并打开应用恢复，点击停止可断开。</string>
+    <string name="notification_dim">远程控制已开启。保持亮屏最多 15 分钟，点击停止可断开。</string>
+    <string name="xiaomi_restricted">小米 / HyperOS：如提示受限设置，请打开应用信息 → 权限管理 → 右上角 ⋮，按系统指引授权。</string>
 </resources>
