@@ -47,15 +47,8 @@ class ScreenLifecycleTest {
         val oldStayOn = shell("settings get global stay_on_while_plugged_in")
         shell("input keyevent 224")
         shell("wm dismiss-keyguard") // disposable non-secure emulator only
-        // Starting instrumentation restarts its target process; re-grant the
-        // already-authorized accessibility service in this disposable test
-        // emulator only. UI automation must not suppress it.
-        val app=inst.targetContext.packageName
-        shell("settings delete secure enabled_accessibility_services")
-        shell("settings put secure accessibility_enabled 0")
-        shell("settings put secure enabled_accessibility_services $app/$app.ControlService")
-        shell("settings put secure accessibility_enabled 1")
-        shell("am start -W -n $app/.MainActivity")
+        // The smoke runner starts instrumentation without restarting the
+        // app process, after verifying the real service is bound.
         waitUntil(25000) { main { ControlService.instance != null } }
         val service = main { ControlService.instance!! }
         fun status() = main { service.localStatusForTest() }
