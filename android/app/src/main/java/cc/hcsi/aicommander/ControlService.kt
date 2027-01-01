@@ -1,0 +1,270 @@
+package cc.hcsi.aicommander
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.app.*
+import android.content.*
+import android.graphics.*
+import android.os.*
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.util.Base64
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
+import java.util.UUID
+import kotlin.math.min
+import kotlin.coroutines.resume
+
+class StopReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) { ControlService.instance?.stop() }
+}
+
+class ControlService : AccessibilityService() {
+    companion object {
+        @Volatile internal var instance: ControlService? = null
+        internal val state = MutableStateFlow("Accessibility disabled")
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var session: Job? = null
+    private var enabled = false
+    private var epoch = ""
+    private var revisionCounter = 0L
+    private var cancelRequested = false
+    private val guard = ReplayGuard()
+    private val notificationId = 12
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) { stop() }
+    }
+    override fun onCreate() { super.onCreate(); registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF)) }
+
+    override fun onServiceConnected() { instance = this; state.value = "Ready — remote access stopped" }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) { revisionCounter++ }
+    override fun onInterrupt() { stop() }
+    override fun onUnbind(intent: Intent?): Boolean { stop(); instance = null; state.value = "Accessibility disabled"; return super.onUnbind(intent) }
+    override fun onDestroy() { stop(); instance = null; scope.cancel(); unregisterReceiver(screenOff); super.onDestroy() }
+
+    /** Must be called by the app UI after a local user explicitly chooses Start. */
+    internal fun start(record: JSONObject) {
+        if (enabled || !notificationAvailable() || !unlocked()) return
+        enabled = true
+        showNotification()
+        session = scope.launch {
+            var wait = 1000L
+            try {
+                while (enabled && isActive) {
+                    if (!unlocked()) { stop(); break }
+                    epoch = UUID.randomUUID().toString()
+                    state.value = "Connecting…"
+                    try {
+                        RelayClient().run(record,guard,{ state.value = "Connected — remote access active"; wait = 1000L }) { tool,args ->
+                            if (!enabled || !unlocked()) Wire.error("LOCAL_ACCESS_STOPPED") else handle(tool,args)
+                        }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { state.value = "Disconnected — reconnecting" }
+                    epoch = ""
+                    delay(wait)
+                    wait = (wait * 2).coerceAtMost(30000L)
+                }
+            } finally {
+                enabled = false; epoch = ""
+                (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(notificationId)
+                state.value = "Ready — remote access stopped"
+            }
+        }
+    }
+
+    internal fun stop() {
+        enabled = false; epoch = ""; cancelRequested = true
+        session?.cancel(); session = null
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(notificationId)
+        if (instance === this) state.value = "Ready — remote access stopped"
+    }
+    private fun notificationAvailable(): Boolean =
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).areNotificationsEnabled()
+
+    private fun showNotification() {
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(NotificationChannel("active","Remote control",NotificationManager.IMPORTANCE_LOW))
+        val stop = PendingIntent.getBroadcast(this,0,Intent(this,StopReceiver::class.java),PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this,1,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
+        manager.notify(notificationId, Notification.Builder(this,"active")
+            .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle("AI Commander remote access")
+            .setContentText("Your AI can see and interact with supported apps. Tap Stop to disconnect.")
+            .setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,"Stop",stop).build()).build())
+    }
+
+    private fun unlocked(): Boolean = !(getSystemService(KEYGUARD_SERVICE) as KeyguardManager).isDeviceLocked &&
+        (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+    private fun permitted(pkg: String): Boolean = pkg.isNotBlank() && pkg != packageName &&
+        pkg != "android" && pkg != "com.android.settings" && pkg != "com.android.systemui" &&
+        !pkg.contains("permissioncontroller",true) && !pkg.contains("packageinstaller",true) &&
+        !pkg.contains("credentialmanager",true)
+    private data class Tree(val root: AccessibilityNodeInfo, val json: JSONObject, val nodes: Map<String,AccessibilityNodeInfo>,
+                            val password: Boolean, val revision: String) {
+        fun close() { nodes.values.forEach { if (it !== root) it.recycle() }; root.recycle() }
+    }
+    private fun tree(): Tree {
+        check(enabled && unlocked()) { "LOCAL_ACCESS_STOPPED" }
+        val root = rootInActiveWindow ?: error("NO_ACTIVE_WINDOW")
+        val pkg = root.packageName?.toString().orEmpty()
+        if (!permitted(pkg)) { root.recycle(); error("PROTECTED_WINDOW") }
+        val records = JSONArray()
+        val nodes = linkedMapOf<String,AccessibilityNodeInfo>()
+        var password = false
+        fun walk(node: AccessibilityNodeInfo, key: String, depth: Int) {
+            if (depth > 24 || nodes.size >= 400 || !node.isVisibleToUser) { if (node !== root) node.recycle(); return }
+            nodes[key] = node
+            val sensitive = node.isPassword
+            password = password || sensitive
+            val bounds = Rect().also(node::getBoundsInScreen)
+            val item = JSONObject().put("nodeId",key).put("className",node.className?.toString().orEmpty())
+                .put("bounds",JSONArray(listOf(bounds.left,bounds.top,bounds.right,bounds.bottom)))
+                .put("clickable",node.isClickable).put("longClickable",node.isLongClickable).put("editable",node.isEditable)
+                .put("enabled",node.isEnabled).put("password",sensitive)
+            if (!sensitive) {
+                item.put("text",node.text?.toString().orEmpty().take(240))
+                item.put("description",node.contentDescription?.toString().orEmpty().take(240))
+                item.put("resourceId",node.viewIdResourceName.orEmpty().take(200))
+            }
+            records.put(item)
+            for (index in 0 until min(node.childCount, 400)) {
+                if (nodes.size >= 400) break
+                node.getChild(index)?.let { walk(it,"$key.$index",depth+1) }
+            }
+        }
+        try { walk(root,"0",0) } catch (e: Exception) { nodes.values.forEach { if (it !== root) it.recycle() }; root.recycle(); throw e }
+        if (password) {
+            nodes.values.forEach { if (it !== root) it.recycle() }; root.recycle()
+            error("PASSWORD_WINDOW")
+        }
+        val json = JSONObject().put("packageName",pkg).put("nodes",records).put("truncated",nodes.size>=400)
+        val material = "$epoch:$revisionCounter:${json}"
+        val hash = MessageDigest.getInstance("SHA-256").digest(material.toByteArray()).joinToString("") { "%02x".format(it) }
+        return Tree(root,json.put("revision",hash),nodes,password,hash)
+    }
+    private fun listApps(): JSONObject {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = packageManager.queryIntentActivities(intent,0).mapNotNull {
+            val p = it.activityInfo.packageName
+            if (permitted(p)) p to it.loadLabel(packageManager).toString() else null
+        }.distinctBy { it.first }.sortedBy { it.first }
+        return JSONObject().put("apps",JSONArray(apps.map { JSONObject().put("packageName",it.first).put("name",it.second) }))
+    }
+    private suspend fun screenshot(): JSONObject = suspendCancellableCoroutine { cont ->
+        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+            override fun onSuccess(result: ScreenshotResult) {
+                val buffer = result.hardwareBuffer
+                try {
+                    val bitmap = Bitmap.wrapHardwareBuffer(buffer,result.colorSpace) ?: error("SCREENSHOT_UNAVAILABLE")
+                    val scale = min(1.0, 1080.0/maxOf(bitmap.width,bitmap.height))
+                    val resized = Bitmap.createScaledBitmap(bitmap,(bitmap.width*scale).toInt(),(bitmap.height*scale).toInt(),true)
+                    val output = ByteArrayOutputStream()
+                    try {
+                        check(resized.compress(Bitmap.CompressFormat.JPEG,72,output))
+                        val bytes = output.toByteArray()
+                        if (cont.isActive) cont.resume(JSONObject().put("mimeType","image/jpeg").put("data",Base64.encodeToString(bytes,Base64.NO_WRAP)))
+                    } finally { if (resized !== bitmap) resized.recycle(); bitmap.recycle() }
+                } catch (_: Exception) { if (cont.isActive) cont.resume(JSONObject().put("error","SCREENSHOT_UNAVAILABLE")) }
+                finally { buffer.close() }
+            }
+            override fun onFailure(errorCode: Int) { if (cont.isActive) cont.resume(JSONObject().put("error","SCREENSHOT_UNAVAILABLE")) }
+        })
+    }
+    private suspend fun snapshot(includeImage: Boolean): JSONObject {
+        val current = tree()
+        try {
+            val result = current.json
+            if (!includeImage) return Wire.text(result)
+            val pic = withTimeoutOrNull(2000) { screenshot() } ?: JSONObject().put("error","SCREENSHOT_TIMEOUT")
+            // Reject stale screenshot if the active window changed while the capture was in flight.
+            val check = tree()
+            try {
+                if (check.revision != current.revision || !enabled || !unlocked()) return Wire.error("PAGE_CHANGED")
+            } finally { check.close() }
+            val image = pic.optString("data")
+            if (image.isEmpty()) return Wire.text(result.put("screenshotError",pic.optString("error")))
+            if (image.length > 1200000) return Wire.text(result.put("screenshotError","SCREENSHOT_TOO_LARGE"))
+            return Wire.text(result).apply { getJSONArray("content").put(JSONObject().put("type","image").put("mimeType","image/jpeg").put("data",image)) }
+        } finally { current.close() }
+    }
+    private suspend fun gesture(x: Int,y: Int,x2: Int,y2: Int,duration: Long): Boolean = suspendCancellableCoroutine { cont ->
+        val display = resources.displayMetrics
+        if (x !in 0 until display.widthPixels || x2 !in 0 until display.widthPixels ||
+            y !in 0 until display.heightPixels || y2 !in 0 until display.heightPixels || duration !in 40..2000) {
+            cont.resume(false); return@suspendCancellableCoroutine
+        }
+        val path = Path().apply { moveTo(x.toFloat(),y.toFloat()); lineTo(x2.toFloat(),y2.toFloat()) }
+        val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path,0,duration)).build()
+        if (!dispatchGesture(g,object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription) { if (cont.isActive) cont.resume(true) }
+            override fun onCancelled(gestureDescription: GestureDescription) { if (cont.isActive) cont.resume(false) }
+        },null)) if (cont.isActive) cont.resume(false)
+    }
+    private suspend fun action(args: JSONObject, expected: String): JSONObject {
+        val tree = tree()
+        try {
+            if (tree.revision != expected || !enabled || !unlocked() || cancelRequested) return JSONObject().put("error","PAGE_CHANGED_OR_CANCELLED")
+            val node = tree.nodes[args.optString("nodeId")]
+            val name = args.getString("action")
+            val ok = when(name) {
+                "click" -> node?.isClickable == true && node.isEnabled && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                "long_click" -> node?.isLongClickable == true && node.isEnabled && node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+                "set_text" -> node?.isEditable == true && node.isEnabled && !node.isPassword &&
+                    args.optString("text").length <= 4096 && node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,
+                        Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,args.getString("text")) })
+                "tap", "swipe" -> {
+                    val x = args.getInt("x"); val y = args.getInt("y")
+                    withTimeoutOrNull(2500) { gesture(x,y,if(name=="tap") x else args.getInt("x2"),if(name=="tap") y else args.getInt("y2"),if(name=="tap") 60 else args.optLong("durationMs",400)) } ?: false
+                }
+                "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+                "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+                else -> false
+            }
+            return JSONObject().put("success",ok)
+        } finally { tree.close() }
+    }
+    private suspend fun handle(tool: String,args: JSONObject): JSONObject {
+        cancelRequested = false
+        return try {
+            when(tool) {
+                "android_list_apps" -> Wire.text(listApps())
+                "android_open_app" -> {
+                    val pkg = args.getString("packageName")
+                    if (!permitted(pkg)) Wire.error("PROTECTED_APP") else {
+                        val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return Wire.error("APP_NOT_FOUND")
+                        startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        Wire.text(JSONObject().put("launched",pkg))
+                    }
+                }
+                "android_snapshot" -> snapshot(args.optBoolean("screenshot",false))
+                "android_action" -> Wire.text(action(args,args.getString("revision")))
+                "android_batch" -> {
+                    val steps = args.getJSONArray("actions")
+                    require(steps.length() in 1..8)
+                    val results = JSONArray()
+                    val revision = args.getString("revision")
+                    for(i in 0 until steps.length()) {
+                        if (!enabled || !unlocked() || cancelRequested) break
+                        val result = action(steps.getJSONObject(i),revision)
+                        results.put(result)
+                        if (result.optBoolean("success") != true) break
+                        delay(100)
+                    }
+                    Wire.text(JSONObject().put("results",results).put("completed",results.length()==steps.length() && results.optJSONObject(results.length()-1)?.optBoolean("success")==true))
+                }
+                "android_cancel" -> { cancelRequested = true; Wire.text(JSONObject().put("cancelled",true)) }
+                "android_status" -> Wire.text(JSONObject().put("active",enabled).put("unlocked",unlocked()).put("capabilities",JSONArray(Wire.tools.toList())))
+                else -> Wire.error("UNSUPPORTED_TOOL")
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            // Do not leak exception messages containing input text or view contents.
+            Wire.error(if(e.message in setOf("PROTECTED_WINDOW","PASSWORD_WINDOW","NO_ACTIVE_WINDOW","LOCAL_ACCESS_STOPPED")) e.message!! else "ACTION_FAILED")
+        }
+    }
+}
