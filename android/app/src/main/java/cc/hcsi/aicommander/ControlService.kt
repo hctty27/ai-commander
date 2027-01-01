@@ -17,6 +17,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.Executors
 import kotlin.math.min
 import kotlin.coroutines.resume
 
@@ -39,6 +40,7 @@ class ControlService : AccessibilityService() {
     private var connected: () -> Boolean = { false }
     private val guard = ReplayGuard()
     private val notificationId = 12
+    private val screenshotExecutor = Executors.newSingleThreadExecutor()
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) { stop() }
     }
@@ -48,7 +50,7 @@ class ControlService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) { revisionCounter++ }
     override fun onInterrupt() { stop() }
     override fun onUnbind(intent: Intent?): Boolean { stop(); instance = null; state.value = "Accessibility disabled"; return super.onUnbind(intent) }
-    override fun onDestroy() { stop(); instance = null; scope.cancel(); unregisterReceiver(screenOff); super.onDestroy() }
+    override fun onDestroy() { stop(); instance = null; scope.cancel(); unregisterReceiver(screenOff); screenshotExecutor.shutdownNow(); super.onDestroy() }
 
     /** Must be called by the app UI after a local user explicitly chooses Start. */
     internal fun start(record: JSONObject) {
@@ -167,19 +169,21 @@ class ControlService : AccessibilityService() {
         return JSONObject().put("apps",JSONArray(apps.map { JSONObject().put("packageName",it.first).put("name",it.second) }))
     }
     private suspend fun screenshot(): JSONObject = suspendCancellableCoroutine { cont ->
-        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+        takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor, object : TakeScreenshotCallback {
             override fun onSuccess(result: ScreenshotResult) {
                 val buffer = result.hardwareBuffer
                 try {
                     val bitmap = Bitmap.wrapHardwareBuffer(buffer,result.colorSpace) ?: error("SCREENSHOT_UNAVAILABLE")
                     val scale = min(1.0, 1080.0/maxOf(bitmap.width,bitmap.height))
-                    val resized = Bitmap.createScaledBitmap(bitmap,(bitmap.width*scale).toInt(),(bitmap.height*scale).toInt(),true)
+                    val software = bitmap.copy(Bitmap.Config.ARGB_8888,false) ?: error("SCREENSHOT_UNAVAILABLE")
+                    val resized = Bitmap.createScaledBitmap(software,(bitmap.width*scale).toInt(),(bitmap.height*scale).toInt(),true)
                     val output = ByteArrayOutputStream()
                     try {
                         check(resized.compress(Bitmap.CompressFormat.JPEG,72,output))
                         val bytes = output.toByteArray()
-                        if (cont.isActive) cont.resume(JSONObject().put("mimeType","image/jpeg").put("data",Base64.encodeToString(bytes,Base64.NO_WRAP)))
-                    } finally { if (resized !== bitmap) resized.recycle(); bitmap.recycle() }
+                        if (cont.isActive) cont.resume(JSONObject().put("mimeType","image/jpeg").put("data",Base64.encodeToString(bytes,Base64.NO_WRAP))
+                            .put("width",resized.width).put("height",resized.height).put("screenWidth",bitmap.width).put("screenHeight",bitmap.height))
+                    } finally { if (resized !== software) resized.recycle(); software.recycle(); bitmap.recycle() }
                 } catch (_: Exception) { if (cont.isActive) cont.resume(JSONObject().put("error","SCREENSHOT_UNAVAILABLE")) }
                 finally { buffer.close() }
             }
@@ -200,6 +204,8 @@ class ControlService : AccessibilityService() {
             val image = pic.optString("data")
             if (image.isEmpty()) return Wire.text(result.put("screenshotError",pic.optString("error")))
             if (image.length > 1200000) return Wire.text(result.put("screenshotError","SCREENSHOT_TOO_LARGE"))
+            result.put("screenshot",JSONObject().put("width",pic.optInt("width")).put("height",pic.optInt("height"))
+                .put("screenWidth",pic.optInt("screenWidth")).put("screenHeight",pic.optInt("screenHeight")))
             return Wire.text(result).apply { getJSONArray("content").put(JSONObject().put("type","image").put("mimeType","image/jpeg").put("data",image)) }
         } finally { current.close() }
     }
