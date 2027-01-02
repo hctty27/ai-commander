@@ -1,0 +1,31 @@
+name: Uninstall candidates
+on:
+  pull_request:
+    paths:
+      - 'scripts/release-templates/uninstall-remote-linux.sh'
+      - 'scripts/release-templates/uninstall-remote-windows.ps1'
+      - 'tests/uninstall_linux_candidate.py'
+      - 'tests/uninstall_windows_candidate.ps1'
+      - '.github/workflows/uninstall-candidates.yml'
+permissions:
+  contents: read
+jobs:
+  linux-synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Linux candidate syntax and isolated synthetic lifecycle
+        run: python3 tests/uninstall_linux_candidate.py
+  windows-synthetic:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Windows PowerShell candidate syntax and synthetic lifecycle
+        shell: powershell
+        run: powershell -NoProfile -File tests/uninstall_windows_candidate.ps1
