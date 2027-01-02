@@ -377,16 +377,16 @@ pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict
                 && kind_index == 2
                 && kind.as_str() == Some("ArrayLiteralAst"))
                 || matches!(
-                kind.as_str(),
-                Some(
-                    "StringConstantExpressionAst"
-                        | "ConstantExpressionAst"
-                        | "CommandParameterAst"
-                        | "VariableExpressionAst"
-                        | "ExpandableStringExpressionAst"
-                        | "SubExpressionAst"
+                    kind.as_str(),
+                    Some(
+                        "StringConstantExpressionAst"
+                            | "ConstantExpressionAst"
+                            | "CommandParameterAst"
+                            | "VariableExpressionAst"
+                            | "ExpandableStringExpressionAst"
+                            | "SubExpressionAst"
+                    )
                 )
-            )
         }) {
             positive = false;
         }
@@ -394,22 +394,22 @@ pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict
     if !nodes.iter().all(|node| {
         (resource_projection && node.as_str() == Some("ArrayLiteralAst"))
             || matches!(
-            node.as_str(),
-            Some(
-                "ScriptBlockAst"
-                    | "NamedBlockAst"
-                    | "PipelineAst"
-                    | "CommandAst"
-                    | "StringConstantExpressionAst"
-                    | "ConstantExpressionAst"
-                    | "CommandParameterAst"
-                    | "VariableExpressionAst"
-                    | "ExpandableStringExpressionAst"
-                    | "SubExpressionAst"
-                    | "StatementBlockAst"
-                    | "CommandExpressionAst"
+                node.as_str(),
+                Some(
+                    "ScriptBlockAst"
+                        | "NamedBlockAst"
+                        | "PipelineAst"
+                        | "CommandAst"
+                        | "StringConstantExpressionAst"
+                        | "ConstantExpressionAst"
+                        | "CommandParameterAst"
+                        | "VariableExpressionAst"
+                        | "ExpandableStringExpressionAst"
+                        | "SubExpressionAst"
+                        | "StatementBlockAst"
+                        | "CommandExpressionAst"
+                )
             )
-        )
     }) {
         positive = false;
     }

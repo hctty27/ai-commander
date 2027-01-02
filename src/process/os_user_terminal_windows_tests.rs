@@ -325,7 +325,8 @@ fn actual_os_user_native_windows_terminal_lifecycle() -> Result<()> {
             "Write-Output alpha,beta",
         ] {
             let a = json!({"command": command});
-            let result = invoke_fixture_start(&processes, &grant, &a, grant.approve_fixture_job(&a));
+            let result =
+                invoke_fixture_start(&processes, &grant, &a, grant.approve_fixture_job(&a));
             assert_eq!(result["isError"], true, "{command}: {result}");
         }
         assert_eq!(processes.sessions.lock().unwrap().len(), before);
