@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 
 from release import numbers, sequence, PUBLISHER, RELEASE_ORIGIN
+from installer_interrupted_recovery import linux_recovery, windows_recovery
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_DOMAIN = b"AI-COMMANDER/official-release-manifest/v1\0"
@@ -196,6 +197,8 @@ def render_linux(version, artifact, old_hashes):
     else
         printf '%s\n' 'The paired Cloud owner may share this device with members using the same OS account file and command permissions (UID 0 means machine-wide root access), without another local prompt.' >/dev/tty || fail 'Local terminal required.'
     fi""")
+    if numbers(version) >= numbers("v0.7.1"):
+        text = linux_recovery(text, replace_exact)
     # Preserve every already-published renderer snapshot (including the
     # historical fixture hashes). Only future Linux versions normalize the
     # footer for installed v0.3.8/v0.3.10 clients' exact ")\n" shape gate.
@@ -359,6 +362,8 @@ def render_windows(version, artifact, source, old):
 Say 'The paired Cloud owner may share this device with members using the same ordinary Windows account file and command permissions without another local prompt.' '配对账号所有者可共享设备；成员使用当前普通 Windows 账户相同的文件和命令权限，无需本机再次确认。'
 ConfirmLocalOperation $operation
 """)
+    if numbers(version) >= numbers("v0.7.1"):
+        text = windows_recovery(text, replace_exact)
     raw = text.encode()
     return b"& {\n" + raw + b"\n}\n", b"& {\n" + raw + b"\n} -RepairStartup\n"
 

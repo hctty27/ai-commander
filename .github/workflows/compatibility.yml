@@ -52,6 +52,10 @@ jobs:
           workspaces: .
       - name: Installer locale and confirmation contract
         run: ./tests/windows_v030_installer_contract.ps1
+      - name: Generated interrupted first-install fixture
+        run: |
+          python .github/scripts/test_installer_interrupted_recovery.py --windows
+          if ($LASTEXITCODE) { throw 'Interrupted installer fixture failed' }
       - name: Native tray, stale Windows update backup and installed worker
         run: |
           $ErrorActionPreference = 'Stop'

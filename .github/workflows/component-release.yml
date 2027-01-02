@@ -17,6 +17,8 @@ on:
       - '.github/scripts/component_release.py'
       - '.github/scripts/test_component_release.py'
       - '.github/scripts/build_release_channel.py'
+      - '.github/scripts/installer_interrupted_recovery.py'
+      - '.github/scripts/test_installer_interrupted_recovery.py'
       - '.github/scripts/mirror_release_r2.py'
       - 'releases/**'
       - 'scripts/package_agent.py'
@@ -82,6 +84,7 @@ jobs:
         run: |
           python3 .github/scripts/test_release.py
           python3 .github/scripts/test_component_release.py
+          python3 .github/scripts/test_installer_interrupted_recovery.py
           python3 .github/actions/windows-read-benchmark/test_prepare.py
           python3 .github/scripts/ci_scope.py --self-test
           python3 .github/scripts/test_linux_cli_path.py
