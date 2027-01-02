@@ -35,6 +35,7 @@ function VerifyInstalled{
 function InitStartup{}
 function StartupInventory{
     if($scenario -ceq 'unknown-task'){throw 'Unknown synthetic task.'}
+    if($scenario -ceq 'admin-boot'){return @{Kind='boot';Task=[pscustomobject]@{Name='synthetic-admin-boot';State=3}}}
     if($script:fixtureTask){return @{Kind='tray-task';Task=$script:fixtureTask;Backup=(Present $backupPath)}}
     if(Present $script:shortcutPath){return @{Kind='old';Backup=$false}}
     if(Present $backupPath){return @{Kind='recover-link';Backup=$true}}
@@ -147,5 +148,6 @@ ExecuteCase 'old-link' $true
 ExecuteCase 'cancel' $false $true
 ExecuteCase 'unknown' $false $true
 ExecuteCase 'unknown-task' $false
+ExecuteCase 'admin-boot' $false
 ExecuteCase 'revoke-failed' $false $true
 ExecuteCase 'busy' $false

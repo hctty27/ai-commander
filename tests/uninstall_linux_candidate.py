@@ -110,6 +110,8 @@ def fixture(scenario, service=False, should_pass=False, answer="y"):
         launcher.symlink_to(agent if scenario != "unknown-launcher" else home / "personal")
         (home / "personal").write_text("DO NOT CHANGE")
         sha = hashlib.sha256(agent.read_bytes()).hexdigest()
+        if scenario == "wrong-image":
+            sha = "a" * 64 if sha != "a" * 64 else "b" * 64
         launch = prefix / "launch.json"
         launch.write_text('{\n  "relay": "' + RELAY + '/",\n  "name": "fixture",\n  "os_user_grant": {\n    "relay_origin": "' + RELAY + '"\n  }\n}\n')
         launch.chmod(0o600)
@@ -216,6 +218,7 @@ def main():
     fixture("active-unknown", service=True)
     fixture("logout-failed", service=True)
     fixture("unknown-launcher")
+    fixture("wrong-image", service=True)
 
 
 if __name__ == "__main__":

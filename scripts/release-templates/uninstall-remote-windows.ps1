@@ -368,7 +368,7 @@ $null=FixedPath $archive
 if(Present $archive){throw 'Backup destination already exists.'}
 # Same-volume no-overwrite move, keeping the private prefix and files intact.
 [IO.Directory]::Move($prefix,$archive)
-if((Present $prefix) -or -not(Test-Path -LiteralPath $archive -PathType Container) -or (Present $reopen) -or (StartupInventory).Kind -cne 'none'){throw 'Private archive moved, but cleanup verification uncertain; inspect the backup.'}
+if((Present $prefix) -or -not(Test-Path -LiteralPath $archive -PathType Container) -or (Present (Join-Path $archive 'os-user-pair.json')) -or (Present $reopen) -or (StartupInventory).Kind -cne 'none'){throw 'Private archive moved, but final startup/pair verification uncertain; inspect the backup and owner dashboard.'}
 Say ("Uninstalled. Private backup: "+$archive) ("已卸载。私有备份："+$archive)
 Say 'Device authorization ended; no installed executable or launcher remains at the old path. Backup retains prior binary, configuration, and revoked state. No other personal files removed.' '设备授权已结束；旧安装路径和启动入口已移除。备份保留旧程序、配置及已撤销状态，未删除其他个人文件。'
 }

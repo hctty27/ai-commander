@@ -280,8 +280,10 @@ archive=$(mktemp -d "$parent/.ai-commander.uninstalled.XXXXXXXX") || fail 'Priva
 same_install && unit_absent && unit_stopped && absent "$pair" && [ "$(status)" = unpaired ] ||
     fail 'Pre-archive state changed; private installation retained.'
 mv -T -- "$prefix" "$archive/installation" || fail 'Private installation archive failed; inspect and retry.'
-absent "$prefix" && absent "$cli" && [ "$(stat -c '%d:%i:%u:%a' "$archive/installation")" = "$original_prefix" ] ||
-    fail 'Archive moved but final verification uncertain; inspect private backup.'
+absent "$prefix" && absent "$cli" && unit_absent &&
+    absent "$archive/installation/os-user-pair.json" &&
+    [ "$(stat -c '%d:%i:%u:%a' "$archive/installation")" = "$original_prefix" ] ||
+    fail 'Archive moved but final startup/pair verification uncertain; inspect private backup and owner dashboard.'
 say "Uninstalled / 已卸载。Private backup / 私有备份: $archive/installation"
 say 'Device authorization ended, exact startup and installed entry removed. No other personal files deleted; backup contains the prior executable and configuration.'
 )
