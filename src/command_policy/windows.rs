@@ -163,6 +163,112 @@ fn safe_named_variable(value: &str, prefix: char, suffix: Option<char>) -> bool 
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+// Explicit, read-only Windows resource projection: the existing parser
+// already admits the two static commands individually. Only a literal,
+// class-specific field list is added, never a general array or expression.
+fn static_resource_projection(source: &str, commands: &[Value], nodes: &[Value]) -> bool {
+    if !source.is_ascii()
+        || commands.len() != 2
+        || nodes
+            .iter()
+            .filter(|node| node.as_str() == Some("ArrayLiteralAst"))
+            .count()
+            != 1
+        || nodes
+            .iter()
+            .filter(|node| node.as_str() == Some("PipelineAst"))
+            .count()
+            != 1
+    {
+        return false;
+    }
+    let Some((left, right)) = source.split_once('|') else {
+        return false;
+    };
+    let left: Vec<_> = left.split_ascii_whitespace().collect();
+    let right: Vec<_> = right.split_ascii_whitespace().collect();
+    if left.len() != 3
+        || right.len() < 3
+        || !left[0].eq_ignore_ascii_case("Get-CimInstance")
+        || !left[1].eq_ignore_ascii_case("-ClassName")
+        || !right[0].eq_ignore_ascii_case("Select-Object")
+        || !right[1].eq_ignore_ascii_case("-Property")
+    {
+        return false;
+    }
+    let allowed: &[&str] = match left[2].to_ascii_lowercase().as_str() {
+        "win32_logicaldisk" => &["DeviceID", "Size", "FreeSpace", "DriveType", "VolumeName"],
+        "win32_operatingsystem" => &[
+            "TotalVisibleMemorySize",
+            "FreePhysicalMemory",
+            "Caption",
+            "Version",
+            "LastBootUpTime",
+        ],
+        "win32_processor" => &[
+            "Name",
+            "LoadPercentage",
+            "NumberOfCores",
+            "NumberOfLogicalProcessors",
+        ],
+        "win32_computersystem" => &[
+            "TotalPhysicalMemory",
+            "NumberOfLogicalProcessors",
+            "NumberOfProcessors",
+        ],
+        _ => return false,
+    };
+    let fields = right[2..].join(" ");
+    let fields: Vec<_> = fields.split(',').map(str::trim).collect();
+    if fields.len() < 2
+        || fields.len() > allowed.len()
+        || !fields
+            .iter()
+            .all(|field| allowed.iter().any(|name| name.eq_ignore_ascii_case(field)))
+    {
+        return false;
+    }
+    // Require the native parser to agree with the exact two-command shape.
+    // The ordinary policy/conflicting blocked-command checks still run below.
+    for (index, name) in ["Get-CimInstance", "Select-Object"].iter().enumerate() {
+        let command = &commands[index];
+        if !command["name"]
+            .as_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case(name))
+            || !command["meaning"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(name))
+        {
+            return false;
+        }
+        let Some(kinds) = command["kinds"].as_array() else {
+            return false;
+        };
+        let expected = if index == 0 {
+            [
+                "StringConstantExpressionAst",
+                "CommandParameterAst",
+                "StringConstantExpressionAst",
+            ]
+        } else {
+            [
+                "StringConstantExpressionAst",
+                "CommandParameterAst",
+                "ArrayLiteralAst",
+            ]
+        };
+        if kinds.len() != expected.len()
+            || !kinds
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.as_str() == Some(expected))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict {
     if source.is_empty()
         || source.len() > MAX_BYTES
@@ -197,8 +303,9 @@ pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict
     // literal data are returned by the fixed parser-only worker. Profile
     // alias/host setup is not established by this isolated probe.
     let mut positive = ast["unsupported_variable"].as_bool() == Some(false);
+    let resource_projection = static_resource_projection(source, commands, nodes);
     let mut unseen = Vec::new();
-    for command in commands {
+    for (command_index, command) in commands.iter().enumerate() {
         let (Some(start), Some(end)) = (command["start"].as_u64(), command["end"].as_u64()) else {
             return Verdict::Unsupported;
         };
@@ -264,40 +371,45 @@ pub fn inspect_powershell(source: &str, ast: &Value, blocks: &[&str]) -> Verdict
         } else {
             positive = false;
         }
-        if !kinds.iter().all(|kind| {
-            matches!(
-                kind.as_str(),
-                Some(
-                    "StringConstantExpressionAst"
-                        | "ConstantExpressionAst"
-                        | "CommandParameterAst"
-                        | "VariableExpressionAst"
-                        | "ExpandableStringExpressionAst"
-                        | "SubExpressionAst"
+        if !kinds.iter().enumerate().all(|(kind_index, kind)| {
+            (resource_projection
+                && command_index == 1
+                && kind_index == 2
+                && kind.as_str() == Some("ArrayLiteralAst"))
+                || matches!(
+                    kind.as_str(),
+                    Some(
+                        "StringConstantExpressionAst"
+                            | "ConstantExpressionAst"
+                            | "CommandParameterAst"
+                            | "VariableExpressionAst"
+                            | "ExpandableStringExpressionAst"
+                            | "SubExpressionAst"
+                    )
                 )
-            )
         }) {
             positive = false;
         }
     }
     if !nodes.iter().all(|node| {
-        matches!(
-            node.as_str(),
-            Some(
-                "ScriptBlockAst"
-                    | "NamedBlockAst"
-                    | "PipelineAst"
-                    | "CommandAst"
-                    | "StringConstantExpressionAst"
-                    | "ConstantExpressionAst"
-                    | "CommandParameterAst"
-                    | "VariableExpressionAst"
-                    | "ExpandableStringExpressionAst"
-                    | "SubExpressionAst"
-                    | "StatementBlockAst"
-                    | "CommandExpressionAst"
+        (resource_projection && node.as_str() == Some("ArrayLiteralAst"))
+            || matches!(
+                node.as_str(),
+                Some(
+                    "ScriptBlockAst"
+                        | "NamedBlockAst"
+                        | "PipelineAst"
+                        | "CommandAst"
+                        | "StringConstantExpressionAst"
+                        | "ConstantExpressionAst"
+                        | "CommandParameterAst"
+                        | "VariableExpressionAst"
+                        | "ExpandableStringExpressionAst"
+                        | "SubExpressionAst"
+                        | "StatementBlockAst"
+                        | "CommandExpressionAst"
+                )
             )
-        )
     }) {
         positive = false;
     }

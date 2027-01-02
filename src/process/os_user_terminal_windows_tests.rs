@@ -293,6 +293,45 @@ fn actual_os_user_native_windows_terminal_lifecycle() -> Result<()> {
     let read = actual_start(&processes, &grant, read)?;
     assert!(complete_output(&processes, &read)?.contains("alpha"));
     println!("ACTUAL_ORDINARY_WRITE_LIST_READ_PIPELINE_OK");
+    #[cfg(windows)]
+    {
+        // Exact live resource query; a normal static property list previously
+        // produced Unsupported even though the single-property query worked.
+        let diagnostics = [
+            (
+                "Get-CimInstance -ClassName Win32_LogicalDisk | Select-Object -Property DeviceID,Size,FreeSpace",
+                "DeviceID",
+            ),
+            (
+                "Get-CimInstance -ClassName Win32_OperatingSystem | Select-Object -Property TotalVisibleMemorySize,FreePhysicalMemory",
+                "FreePhysicalMemory",
+            ),
+        ];
+        for (command, field) in diagnostics {
+            let start = actual_start(&processes, &grant, command)?;
+            assert!(complete_output(&processes, &start)?.contains(field));
+        }
+        let gated = "Get-CimInstance -ClassName Win32_LogicalDisk | Select-Object -Property DeviceID,Size,FreeSpace";
+        let ast = platform::parse_os_user_command(&fixture.0, gated)?;
+        assert_eq!(
+            os_user_windows::inspect_powershell(gated, &ast, &["Select-Object"]),
+            os_user_windows::Verdict::Blocked("Select-Object".to_owned())
+        );
+        let before = processes.sessions.lock().unwrap().len();
+        for command in [
+            "Get-CimInstance -ClassName Win32_LogicalDisk | Select-Object -Property DeviceID,UnknownField",
+            "Get-CimInstance -ClassName Win32_LogicalDisk | Select-Object -Property DeviceID,$dynamic",
+            "Get-CimInstance -ClassName Win32_LogicalDisk | Select-Object -Property DeviceID,Size; Write-Output unexpected",
+            "Write-Output alpha,beta",
+        ] {
+            let a = json!({"command": command});
+            let result =
+                invoke_fixture_start(&processes, &grant, &a, grant.approve_fixture_job(&a));
+            assert_eq!(result["isError"], true, "{command}: {result}");
+        }
+        assert_eq!(processes.sessions.lock().unwrap().len(), before);
+        println!("ACTUAL_STATIC_WINDOWS_RESOURCE_PROJECTION_OK");
+    }
     let warned = actual_start(&processes, &grant, unseen)?;
     assert!(
         warned["content"][0]["text"]
