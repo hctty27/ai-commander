@@ -29,11 +29,13 @@ jobs:
       component: ${{ inputs.component || 'all' }}
 
   integration-windows-fixtures:
-    # These proofs use distinct temporary users, launchers, versions and TLS fixtures.
+    # The tray and signed-component proofs already ran sequentially on one VM;
+    # keep their separate disposable users/TLS paths and reuse built dependencies.
+    # The two version-stamped migrations have their own parallel VM.
     strategy:
       fail-fast: false
       matrix:
-        group: [tray, migrations, signed-component]
+        group: [tray-and-signed, migrations]
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -56,10 +58,10 @@ jobs:
         with:
           workspaces: .
       - name: Installer locale and confirmation contract
-        if: matrix.group == 'tray'
+        if: matrix.group == 'tray-and-signed'
         run: ./tests/windows_v030_installer_contract.ps1
       - name: Native tray, stale Windows update backup and installed worker
-        if: matrix.group == 'tray'
+        if: matrix.group == 'tray-and-signed'
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --locked --bin agent --bin agent-tray
@@ -87,7 +89,7 @@ jobs:
           ./tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -LegacyAclV030
           ./tests/windows_v030_locale_upgrade_installer.ps1 -Agent target/debug/agent.exe -Tray target/debug/agent-tray.exe -LegacyAclV030 -LegacyLaunchAlreadyPrivate
       - name: Compile isolated signed Windows component runtime fixture
-        if: matrix.group == 'signed-component'
+        if: matrix.group == 'tray-and-signed'
         shell: bash
         run: |
           set -euo pipefail
@@ -100,7 +102,7 @@ jobs:
           AIC_RELEASE_VERSION=v0.3.10 cargo build --locked --manifest-path "$work/agent/Cargo.toml" --bin agent
           cp "$CARGO_TARGET_DIR/debug/agent.exe" "$work/test-agent.exe"
       - name: Actual Windows ordinary-account independent signed HTTPS handoff
-        if: matrix.group == 'signed-component'
+        if: matrix.group == 'tray-and-signed'
         run: ./tests/windows_component_update_standard_account.ps1 -Agent "$env:RUNNER_TEMP/windows-component/test-agent.exe" -Fixture "$env:RUNNER_TEMP/windows-component"
       - run: cargo fmt --all -- --check
 
