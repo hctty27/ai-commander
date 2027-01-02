@@ -32,7 +32,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def linux_case(src, initial, *, consent=True, conflict=False, marker=False, verify=True, ready=True, drift=False):
+def linux_case(src, initial, *, consent=True, conflict=False, marker=False, verify=True, ready=True, drift=False, policy_drift=False):
     # Extract exact generated recovery and common dormant-proof section. The
     # fixture only redirects systemd-path inventory into its disposable tree,
     # suppresses /dev/tty printing, and substitutes native responses. It does
@@ -120,14 +120,18 @@ systemctl() {
    esac
    return 1
 }
-confirm_local_operation() { printf '%s\n' consent >>"$FIX_LOG"; [ "$FIX_CONSENT" = 1 ] || fail "$1"; }
+confirm_local_operation() {
+    printf '%s\n' consent >>"$FIX_LOG"
+    [ "$FIX_CONSENT" = 1 ] || fail "$1"
+    if [ "$FIX_POLICY_DRIFT" = 1 ]; then printf '%s\n' changed >>"$receipt"; fi
+}
 download_package() { fail 'unexpected package download in same-version fixture'; }
 '''
         env = {**os.environ, "FIX_PREFIX": str(prefix), "FIX_HOME": str(home),
                "FIX_SYSTEM": str(system), "FIX_TEMP": str(root), "FIX_LOG": str(log),
                "FIX_PAIR": str(pair), "FIX_STATUS": str(status),
                "FIX_CONSENT": str(int(consent)), "FIX_VERIFY": str(int(verify)),
-               "FIX_READY": str(int(ready)), "FIX_DRIFT": str(int(drift))}
+               "FIX_READY": str(int(ready)), "FIX_DRIFT": str(int(drift)), "FIX_POLICY_DRIFT": str(int(policy_drift))}
         original = digest(pair) if pair.exists() else None
         # Stop before real boot code. If a refusal occurred, the marker MUST
         # never appear. Check ordering and exactly which native commands ran.
@@ -154,7 +158,7 @@ def linux_tests(src):
     for label, kw in (("unknown", {"initial":"unknown"}), ("cancelled", {"consent":False}),
                       ("edited startup/dangling service", {"conflict":True}), ("completed locale", {"marker":True}),
                       ("grant verify failure", {"verify":False}), ("ready failure", {"ready":False}),
-                      ("status changes after consent", {"drift":True})):
+                      ("status changes after consent", {"drift":True}), ("receipt changed after consent", {"policy_drift":True})):
         res, calls, before, after = linux_case(src, kw.pop("initial", "paired"), **kw)
         assert res.returncode != 0 and "would register only after proofs" not in calls, (label, calls, res.stdout, res.stderr)
         assert before == after and "--repair-os-user-pair" not in calls

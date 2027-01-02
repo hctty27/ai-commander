@@ -66,9 +66,28 @@ recovery_status() {
         *) return 1;;
     esac
 }
+recovery_original_snapshot() {
+    first_install_layout &&
+    [ "$before_hash" = "$(sha256sum "$receipt" | awk '{print $1}')" ] &&
+    [ "$installed_sha" = "$(sha256sum "$installed" | awk '{print $1}')" ] &&
+    [ "$before_receipt" = "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' "$receipt")" ] &&
+    [ "$before_image" = "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' "$installed")" ] &&
+    [ "$pair_before" = "$(recovery_pair_stamp)" ]
+}
+recovery_policy_snapshot() {
+    # Existing independent receipt preflight rejects duplicate/unknown
+    # fields; native upgrade independently validates the exact policy.
+    # Permit canonical field reordering and only the admitted image digest
+    # to differ afterward, never a changed root, name or consent.
+    sed -e '/^  "sha256": /d' -e 's/,$//' "$1" | LC_ALL=C sort
+}
 recover_first_install() {
     first_install_layout || fail 'Existing systemd unit is not the exact supported unit, or the installation is not an incomplete first install. No changes made.'
     pair_before=$(recovery_pair_stamp) || fail 'Existing pair file could not be safely identified; no changes made.'
+    recovery_original_snapshot || fail 'Existing installation changed; no changes made.'
+    cp -- "$receipt" "$tmp/recovery-prior-launch"
+    recovery_original_snapshot && cmp -s "$receipt" "$tmp/recovery-prior-launch" || fail 'Existing receipt changed; no changes made.'
+    recovery_policy_snapshot "$tmp/recovery-prior-launch" >"$tmp/recovery-prior-policy"
     old_status=
     # A native image CAS journal prevents even native status until upgraded.
     # Recovery of that exact CAS can be approved, but no pairing/startup may
@@ -83,19 +102,13 @@ recover_first_install() {
         printf '\nFirst installation incomplete; no startup service exists. Retain the original account, working directory, name and permission consent. A revoked or unpaired device requires new owner approval. Create and start the service only after native grant and readiness verification.\n' >/dev/tty || fail 'Local terminal required.'
     fi
     confirm_local_operation 'Cancelled; existing local pairing retained.'
-    first_install_layout &&
-    [ "$before_hash" = "$(sha256sum "$receipt" | awk '{print $1}')" ] &&
-    [ "$installed_sha" = "$(sha256sum "$installed" | awk '{print $1}')" ] &&
-    [ "$before_receipt" = "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' "$receipt")" ] &&
-    [ "$before_image" = "$(stat -c '%d:%i:%u:%g:%a:%h:%s:%y:%z' "$installed")" ] &&
-    [ "$pair_before" = "$(recovery_pair_stamp)" ] ||
-        fail 'Existing installation or startup changed; no changes made.'
+    recovery_original_snapshot || fail 'Existing installation or startup changed; no changes made.'
     if [ -n "$old_status" ]; then
         [ "$old_status" = "$(recovery_status)" ] || fail 'Pairing status changed after local confirmation; rerun to approve the current state.'
     fi
     if [ "$upgrade_needed" = 1 ]; then
         download_package
-        first_install_layout || fail 'Startup appeared during package download; no upgrade performed.'
+        recovery_original_snapshot || fail 'Installation or startup changed during package download; no upgrade performed.'
         "$binary" upgrade --prefix "$prefix" --sha256 "$agent_sha" --from-sha256 "$installed_sha" --preserve-os-user ||
             fail 'Exact stopped native upgrade not confirmed. Rerun this same verified package; no service started.'
     fi
@@ -114,6 +127,9 @@ recover_first_install() {
     first_install_layout && cmp -s "$receipt" "$tmp/expected-launch" &&
     [ "$pair_before" = "$(recovery_pair_stamp)" ] ||
         fail 'Local receipt changed before native recovery.'
+    recovery_policy_snapshot "$tmp/expected-launch" >"$tmp/recovery-final-policy"
+    cmp -s "$tmp/recovery-prior-policy" "$tmp/recovery-final-policy" || fail 'Original local policy changed; no recovery attempted.'
+    if [ "$upgrade_needed" = 0 ]; then cmp -s "$tmp/recovery-prior-launch" "$tmp/expected-launch" || fail 'Original local receipt changed; no recovery attempted.'; fi
     recovering_first_install=1
     if [ "$current_status" != 'Verified OS-user pairing status: paired.' ]; then
         "$installed" remote --repair-os-user-pair --prefix "$prefix" ||
@@ -228,6 +244,7 @@ if($mode -ceq 'tray'){
      $inventory=StartupInventory
      if(!(IsInterruptedFirstInstall) -or (SnapshotPair) -cne $pairBefore){throw 'Interrupted installation state changed before confirmation; no startup attempted.'}
      AssertStoppedProcesses
+     if((Digest $installed) -cne $observed -or (PolicySnapshot (AssertLocalV3 $launch $expectedName $config.sha256)) -cne $priorPolicy){throw 'Original local policy or exact executable changed after local confirmation; no startup attempted.'}
      if($initialInterruptedStatus -and (ReadPairingStatus) -cne $initialInterruptedStatus){throw 'Pairing status changed after local confirmation; rerun to approve the current state.'}
    }else{StopApprovedTrayAfterConsent}
  }''')
